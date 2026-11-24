@@ -2,10 +2,8 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +25,7 @@ import (
 	"github.com/ClaraCora/CPanelde/internal/model"
 	"github.com/ClaraCora/CPanelde/internal/monitor"
 	"github.com/ClaraCora/CPanelde/internal/nlog"
+	"github.com/ClaraCora/CPanelde/internal/platformclient"
 	"github.com/ClaraCora/CPanelde/internal/tracker"
 )
 
@@ -877,20 +876,11 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if deltaUsers == nil || len(deltaUsers) == 0 {
 			return
 		}
-		merged := mergeUsers(s.lastUsers, deltaUsers)
+		merged := kernel.MergeUsers(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
 			s.applyUserUpdate(ctx, merged, computeUserHash(merged))
 			return
-		}
-
-		for _, delta := range deltaUsers {
-			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
-					break
-				}
-			}
 		}
 
 		prevUsers, prevHash := s.prepareUserState(merged)
@@ -935,31 +925,6 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 	default:
 		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
 	}
-}
-
-// mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
-// appended, existing users have their properties overwritten.
-func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
-	// Handle nil slices
-	if base == nil {
-		base = []model.UserSpec{}
-	}
-	if delta == nil {
-		return base
-	}
-
-	m := make(map[int]model.UserSpec, len(base))
-	for _, u := range base {
-		m[u.ID] = u
-	}
-	for _, u := range delta {
-		m[u.ID] = u
-	}
-	out := make([]model.UserSpec, 0, len(m))
-	for _, u := range m {
-		out = append(out, u)
-	}
-	return out
 }
 
 // subtractUsers returns base with all users in delta removed.
@@ -1072,15 +1037,20 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
-	payload := s.beginReport()
-	if payload == nil {
-		return
+	// Sample the final fraction of a tracking interval before the kernel stops.
+	s.trackAndEnforce(context.Background())
+	for {
+		payload := s.beginReport()
+		if err := s.sink.Report(*payload); err != nil {
+			nlog.Core().Warn("failed to push final report", "error", err)
+			return
+		}
+		s.completeReport(payload.BatchID)
+		// A previously unconfirmed batch must finish before flushing newer bytes.
+		if !s.tracker.HasTraffic() {
+			return
+		}
 	}
-	if err := s.sink.Report(*payload); err != nil {
-		nlog.Core().Warn("failed to push final report", "error", err)
-		return
-	}
-	s.completeReport(payload.BatchID)
 }
 
 func (s *Service) beginReport() *controlplane.ReportPayload {
@@ -1096,10 +1066,10 @@ func (s *Service) beginReport() *controlplane.ReportPayload {
 	metrics["kernel_status"] = s.kernel.IsRunning()
 	payload := controlplane.ReportPayload{
 		AppliedRevision: s.appliedRevision,
-		BatchID:         newReportBatchID(),
+		BatchID:         platformclient.NewTelemetryKey(),
 		OccurredAt:      time.Now().UTC().Format(time.RFC3339Nano),
-		Traffic:         cloneTraffic(s.tracker.FlushTraffic()),
-		Alive:           cloneAliveIPs(s.tracker.FlushAliveIPs()),
+		Traffic:         s.tracker.FlushTraffic(),
+		Alive:           s.tracker.FlushAliveIPs(),
 		Online:          s.tracker.CurrentOnline(),
 		CPU:             status.CPU,
 		Mem:             [2]uint64{status.MemTotal, status.MemUsed},
@@ -1169,14 +1139,6 @@ func cloneMetrics(input map[string]interface{}) map[string]interface{} {
 		output[key] = value
 	}
 	return output
-}
-
-func newReportBatchID() string {
-	var random [12]byte
-	if _, err := rand.Read(random[:]); err == nil {
-		return "tel-" + hex.EncodeToString(random[:])
-	}
-	return fmt.Sprintf("tel-%d", time.Now().UnixNano())
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
@@ -1284,6 +1246,8 @@ func computeUserHash(users []model.UserSpec) string {
 		h.Write(buf[:])
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
 		h.Write(buf[:])
+		io.WriteString(h, u.RouteScope)
+		h.Write([]byte{0})
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -1297,12 +1261,8 @@ func (s *Service) sendDeviceBatch() {
 		return
 	}
 
-	devices := s.tracker.FlushAliveIPs()
-	// FlushAliveIPs returns nil if no changes since last flush. Still invoke the
-	// sink so a control plane can retry a snapshot whose response was lost.
-	if devices == nil {
-		nlog.Core().Debug("device snapshot unchanged, checking pending delivery")
-	}
+	devices := s.tracker.DevicePresence()
+	// An idle tick still retries a pending snapshot after a lost response.
 	s.sink.ReportDevices(s.wsClient, devices)
 	if devices != nil {
 		nlog.Core().Debug("device snapshot sent", "users", len(devices))

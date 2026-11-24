@@ -68,7 +68,7 @@ func (s *Stream) Run(ctx context.Context) {
 		if err != nil {
 			nlog.Core().Warn("device platform stream disconnected", "error", err, "retry_in", backoff)
 		}
-		if time.Since(connectedAt) > 30*time.Second {
+		if !connectedAt.IsZero() && time.Since(connectedAt) > 30*time.Second {
 			backoff = s.backoffInitial
 		}
 		timer := time.NewTimer(backoff)

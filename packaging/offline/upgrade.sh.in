@@ -214,6 +214,13 @@ else
 fi
 "$AGENT_SOURCE" -v >/dev/null || fail 'Target Agent cannot execute on this host'
 "$CLI_SOURCE" version >/dev/null || fail 'Target CLI cannot execute on this host'
+# Pin the installed version and the backup to one operation, including
+# upgrades started by the online installer.
+if [ "$action" != --check ]; then
+  trap cleanup EXIT
+  trap 'exit 130' HUP INT TERM
+  acquire_lock
+fi
 installation_check
 if [ "$action" != --rollback ]; then
   current_base=${CURRENT%%+*}
@@ -229,9 +236,6 @@ if [ "$action" = --apply ] && [ "$CURRENT" = "$VERSION" ] && \
   [ "$(sha256sum "$BIN_DIR/coradectl" | awk '{print $1}')" = "$(sha256sum "$CLI_SOURCE" | awk '{print $1}')" ]; then
   log 'This exact release is already installed. No restart needed.'; exit 0
 fi
-trap cleanup EXIT
-trap 'exit 130' HUP INT TERM
-acquire_lock
 backup_current
 STAGE_DIR=$(mktemp -d "$BIN_DIR/.corade-offline-XXXXXX")
 cp "$AGENT_SOURCE" "$STAGE_DIR/corade"

@@ -58,7 +58,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["route"] = buildRoutesForUsers(nc, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), users)
+	cfg["route"] = buildRoutesForUsers(nc, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
 	// Automatically enable rule_set caching (cache_file) when panel routes
 	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
@@ -307,34 +307,24 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 	}
 }
 
-func buildRoutesForUsers(nc *model.NodeSpec, custom []map[string]any, users []model.UserSpec) M {
+func buildRoutesForUsers(nc *model.NodeSpec, custom []map[string]any) M {
 	if len(nc.RouteProfiles) == 0 {
 		return buildRoutes(nc.Routes, nc.CustomRouteRules, custom, nc.DefaultOutboundTag)
 	}
 	route := buildRoutes(nil, nil, nil)
 	rules, _ := route["rules"].([]M)
 	for scope, profile := range nc.RouteProfiles {
-		userIDs := make([]string, 0)
-		for _, user := range users {
-			userScope := user.RouteScope
-			if userScope != "admin" {
-				userScope = "member"
-			}
-			if scope == userScope {
-				userIDs = append(userIDs, user.UUID)
-			}
-		}
-		if len(userIDs) == 0 {
+		if scope != "member" && scope != "admin" {
 			continue
 		}
 		for _, rule := range profile.CustomRouteRules {
 			for _, compiled := range compileCustomRouteRule(rule) {
-				compiled["auth_user"] = userIDs
+				compiled["auth_user_scope"] = scope
 				rules = append(rules, compiled)
 			}
 		}
 		if tag := strings.TrimSpace(profile.DefaultOutboundTag); tag != "" {
-			rules = append(rules, M{"auth_user": userIDs, "network": []string{"tcp", "udp"}, "outbound": tag})
+			rules = append(rules, M{"auth_user_scope": scope, "network": []string{"tcp", "udp"}, "outbound": tag})
 		}
 	}
 	for _, cr := range custom {

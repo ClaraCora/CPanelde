@@ -35,3 +35,17 @@ func (r *AuthUserItem) String() string {
 	}
 	return F.ToString("auth_user=[", strings.Join(r.users, " "), "]")
 }
+
+// AuthUserScopeLookup supplies the current scope of an authenticated inbound user.
+type AuthUserScopeLookup func(string) string
+
+type authUserScopeItem struct {
+	scope  string
+	lookup AuthUserScopeLookup
+}
+
+func (r *authUserScopeItem) Match(metadata *adapter.InboundContext) bool {
+	return metadata.User != "" && r.lookup(metadata.User) == r.scope
+}
+
+func (r *authUserScopeItem) String() string { return "auth_user_scope=" + r.scope }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -16,6 +17,19 @@ type Inbound interface {
 	Lifecycle
 	Type() string
 	Tag() string
+}
+
+// InboundUser keeps the authenticated identity of a connection across user-list updates.
+type InboundUser struct {
+	Index int
+	Name  string
+}
+
+func (u InboundUser) String() string {
+	if u.Name != "" {
+		return u.Name
+	}
+	return strconv.Itoa(u.Index)
 }
 
 type UpdatableInbound[T any] interface {

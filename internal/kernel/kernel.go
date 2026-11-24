@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync/atomic"
 
 	"github.com/ClaraCora/CPanelde/internal/model"
 	"golang.org/x/time/rate"
@@ -118,6 +119,24 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// MergeUsers overlays a panel delta by user ID, retaining the existing order.
+func MergeUsers(base, delta []model.UserSpec) []model.UserSpec {
+	users := append([]model.UserSpec(nil), base...)
+	index := make(map[int]int, len(base))
+	for i, user := range base {
+		index[user.ID] = i
+	}
+	for _, user := range delta {
+		if i, exists := index[user.ID]; exists {
+			users[i] = user
+		} else {
+			index[user.ID] = len(users)
+			users = append(users, user)
+		}
+	}
+	return users
+}
+
 // UserDiff computes which users to add and which to remove when transitioning
 // from oldUsers to newUsers. This is a pure helper used by callers; kernels
 // may also use it internally.
@@ -138,9 +157,37 @@ func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.User
 		}
 	}
 	for _, u := range oldUsers {
-		if _, exists := newMap[u.ID]; !exists {
+		if next, exists := newMap[u.ID]; !exists || next.UUID != u.UUID {
 			toRemove = append(toRemove, u)
 		}
 	}
 	return
+}
+
+// RouteScopes publishes an immutable role table for hot membership updates.
+type RouteScopes struct {
+	users atomic.Pointer[map[string]string]
+}
+
+func (s *RouteScopes) Replace(users []model.UserSpec, name func(model.UserSpec) string) {
+	if len(users) == 0 {
+		s.users.Store(nil)
+		return
+	}
+	scopes := make(map[string]string, len(users))
+	for _, user := range users {
+		scope := "member"
+		if user.RouteScope == "admin" {
+			scope = "admin"
+		}
+		scopes[name(user)] = scope
+	}
+	s.users.Store(&scopes)
+}
+
+func (s *RouteScopes) Lookup(name string) string {
+	if users := s.users.Load(); users != nil {
+		return (*users)[name]
+	}
+	return ""
 }

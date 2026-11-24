@@ -106,8 +106,26 @@ func TestReportBatchRetainsPayloadAndKeyAcrossLostResponse(t *testing.T) {
 	}
 }
 
+func TestShutdownSendsFinalKernelCountersAfterPendingBatch(t *testing.T) {
+	cp := &reportTestControlPlane{}
+	s := newService(&config.Config{}, cp)
+	s.kernel = &fakeKernel{running: true, traffic: map[int][2]int64{7: {175, 260}}}
+	s.tracker.Process(map[int][2]int64{7: {100, 200}}, nil, 0)
+	pending := s.beginReport()
+
+	s.pushReportSync()
+	reports := cp.snapshotReports()
+	if len(reports) != 2 || reports[0].BatchID != pending.BatchID || reports[0].Traffic[7] != [2]int64{100, 200} {
+		t.Fatalf("pending report delivery = %+v", reports)
+	}
+	if reports[1].BatchID == pending.BatchID || reports[1].Traffic[7] != [2]int64{75, 60} {
+		t.Fatalf("final report = %+v", reports[1])
+	}
+}
+
 type fakeKernel struct {
 	running bool
+	traffic map[int][2]int64
 
 	startErr  error
 	reloadErr error
@@ -178,7 +196,7 @@ func (f *fakeKernel) UpdateUsers(users []model.UserSpec) (int, int, error) {
 }
 func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[int]map[string]bool, int, error) {
 	_ = ctx
-	return nil, nil, 0, nil
+	return f.traffic, nil, 0, nil
 }
 func (f *fakeKernel) CloseConnection(ctx context.Context, connID string) error {
 	_, _ = ctx, connID

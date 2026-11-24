@@ -55,3 +55,29 @@ func TestStreamUsesBearerHeaderAndDeliversEnvelope(t *testing.T) {
 	}
 	cancel()
 }
+
+func TestStreamBacksOffBeforeFirstConnection(t *testing.T) {
+	attempts := make(chan time.Time, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts <- time.Now()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	const initial = 20 * time.Millisecond
+	stream := NewStream("ws"+strings.TrimPrefix(server.URL, "http"), "", initial, 4*initial, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go stream.Run(ctx)
+	var previous time.Time
+	for _, minimum := range []time.Duration{0, initial, 2 * initial, 4 * initial} {
+		select {
+		case attempt := <-attempts:
+			if attempt.Sub(previous) < minimum {
+				t.Fatalf("reconnect delay = %v, want at least %v", attempt.Sub(previous), minimum)
+			}
+			previous = attempt
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for reconnect")
+		}
+	}
+}

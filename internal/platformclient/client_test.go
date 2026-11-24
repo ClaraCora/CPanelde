@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -224,5 +226,32 @@ func TestClientReturnsStructuredPlatformError(t *testing.T) {
 	apiErr, ok := err.(*APIError)
 	if !ok || apiErr.Status != http.StatusUnauthorized || apiErr.Code != "AGENT_TOKEN_INVALID" {
 		t.Fatalf("unexpected error %#v", err)
+	}
+}
+
+func TestTelemetryKeysShareOneStreamAcrossConcurrentBatches(t *testing.T) {
+	const count = 64
+	keys := make(chan string, count)
+	for range count {
+		go func() { keys <- NewTelemetryKey() }()
+	}
+	format := regexp.MustCompile(`^t2-([0-9a-f]{32})-([1-9][0-9]*)$`)
+	seen := make(map[int64]bool)
+	var stream string
+	for range count {
+		key := <-keys
+		parts := format.FindStringSubmatch(key)
+		if parts == nil {
+			t.Fatalf("invalid telemetry key %q", key)
+		}
+		if stream != "" && stream != parts[1] {
+			t.Fatal("concurrent batches used different process streams")
+		}
+		stream = parts[1]
+		sequence, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || seen[sequence] {
+			t.Fatalf("invalid or repeated sequence in %q", key)
+		}
+		seen[sequence] = true
 	}
 }

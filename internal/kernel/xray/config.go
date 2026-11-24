@@ -78,7 +78,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["routing"] = buildRoutingForUsers(nc, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), users)
+	cfg["routing"] = buildRoutingForUsers(nc, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
 	mergeCustomXray(cfg, kcfg)
 	return cfg
@@ -687,37 +687,26 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 	}
 }
 
-// buildRoutingForUsers applies scoped route profiles to the stable Xray client
-// email (user@ID). Profiles are emitted as user-scoped field rules so admin
-// subscriptions cannot inherit member-only routing and vice versa.
-func buildRoutingForUsers(nc *model.NodeSpec, customRules []map[string]any, users []model.UserSpec) M {
+// buildRoutingForUsers resolves each authenticated email against the current role table.
+func buildRoutingForUsers(nc *model.NodeSpec, customRules []map[string]any) M {
 	if len(nc.RouteProfiles) == 0 {
 		return buildRouting(nc.Routes, nc.CustomRouteRules, customRules, effectiveDefaultOutboundTag(nc.DefaultOutboundTag))
 	}
 	routing := buildRouting(nil, nil, nil)
 	xrayRules, _ := routing["rules"].([]M)
 	for scope, profile := range nc.RouteProfiles {
-		emails := make([]string, 0)
-		for _, user := range users {
-			userScope := user.RouteScope
-			if userScope != "admin" {
-				userScope = "member"
-			}
-			if scope == userScope {
-				emails = append(emails, userEmail(user.ID))
-			}
-		}
-		if len(emails) == 0 {
+		if scope != "member" && scope != "admin" {
 			continue
 		}
+		attributes := map[string]string{routeScopeAttribute: "^" + scope + "$"}
 		for _, rule := range profile.CustomRouteRules {
 			for _, compiled := range compileCustomRouteRule(rule) {
-				compiled["user"] = emails
+				compiled["attrs"] = attributes
 				xrayRules = append(xrayRules, compiled)
 			}
 		}
 		if tag := firstDefaultOutboundTag([]string{profile.DefaultOutboundTag}); tag != "" {
-			xrayRules = append(xrayRules, M{"type": "field", "user": emails, "network": "tcp,udp", "outboundTag": tag})
+			xrayRules = append(xrayRules, M{"type": "field", "attrs": attributes, "network": "tcp,udp", "outboundTag": tag})
 		}
 	}
 	for _, cr := range customRules {

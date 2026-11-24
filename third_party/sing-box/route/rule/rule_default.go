@@ -90,6 +90,15 @@ func NewDefaultRule(ctx context.Context, logger log.ContextLogger, options optio
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
+	if options.AuthUserScope != "" {
+		lookup := service.FromContext[AuthUserScopeLookup](ctx)
+		if lookup == nil {
+			return nil, E.New("auth_user_scope requires a scope lookup")
+		}
+		item := &authUserScopeItem{scope: options.AuthUserScope, lookup: lookup}
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
 	if len(options.Protocol) > 0 {
 		item := NewProtocolItem(options.Protocol)
 		rule.items = append(rule.items, item)

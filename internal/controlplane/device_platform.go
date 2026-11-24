@@ -42,7 +42,7 @@ type deviceReport struct {
 	key        string
 	occurredAt string
 	devices    map[int][]string
-	next       map[int][]string
+	next       *deviceReport
 }
 
 func NewDevicePlatformControlPlane(
@@ -143,7 +143,7 @@ func (p *DevicePlatformControlPlane) Report(payload ReportPayload) error {
 	defer cancel()
 	key := payload.BatchID
 	if key == "" {
-		key = platformclient.NewIdempotencyKey(fmt.Sprintf("node-%d", p.nodeID))
+		key = platformclient.NewTelemetryKey()
 	}
 	occurredAt := payload.OccurredAt
 	if occurredAt == "" {
@@ -195,7 +195,7 @@ func (p *DevicePlatformControlPlane) ReportApplication(result ApplicationResult)
 		}
 	}
 	p.pendingApplications = append(p.pendingApplications, applicationReport{
-		key: platformclient.NewIdempotencyKey(fmt.Sprintf("apply-%d-%d", p.nodeID, result.Revision)),
+		key: platformclient.NewTelemetryKey(),
 		event: platformclient.TelemetryEvent{
 			Type: "node.application", NodeID: p.nodeID, OccurredAt: time.Now().UTC().Format(time.RFC3339Nano),
 			Data: map[string]any{"revision": result.Revision, "status": result.Status, "stage": result.Stage, "error": result.Error},
@@ -233,24 +233,22 @@ func (p *DevicePlatformControlPlane) ReportDevices(push PushClient, devices map[
 	_ = push // device-platform telemetry uses the encrypted HTTP channel
 	normalizedDevices := cloneDeviceMap(devices)
 	p.deviceMu.Lock()
+	if normalizedDevices != nil {
+		switch {
+		case p.pendingDevice == nil:
+			p.pendingDevice = p.newDeviceReport(normalizedDevices)
+		case reflect.DeepEqual(normalizedDevices, p.pendingDevice.devices):
+			p.pendingDevice.next = nil
+		default:
+			// Keep only the newest observation behind the immutable retry batch.
+			p.pendingDevice.next = p.newDeviceReport(normalizedDevices)
+		}
+	}
 	if p.pendingDevice == nil {
-		if normalizedDevices == nil {
-			p.deviceMu.Unlock()
-			return
-		}
-		p.pendingDevice = &deviceReport{
-			key:        platformclient.NewIdempotencyKey(fmt.Sprintf("devices-%d", p.nodeID)),
-			occurredAt: time.Now().UTC().Format(time.RFC3339Nano),
-			devices:    normalizedDevices,
-		}
-	} else if normalizedDevices != nil && !reflect.DeepEqual(normalizedDevices, p.pendingDevice.devices) {
-		// Keep the newest snapshot aside while the old request is retried with
-		// its original idempotency key. A snapshot is replaceable, but a batch
-		// key must never be reused for different contents.
-		p.pendingDevice.next = normalizedDevices
+		p.deviceMu.Unlock()
+		return
 	}
 	current := *p.pendingDevice
-	current.devices = cloneDeviceMap(p.pendingDevice.devices)
 	p.deviceMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -267,16 +265,17 @@ func (p *DevicePlatformControlPlane) ReportDevices(push PushClient, devices map[
 	}
 	p.deviceMu.Lock()
 	if p.pendingDevice != nil && p.pendingDevice.key == current.key {
-		if p.pendingDevice.next != nil {
-			p.pendingDevice.devices = p.pendingDevice.next
-			p.pendingDevice.next = nil
-			p.pendingDevice.key = platformclient.NewIdempotencyKey(fmt.Sprintf("devices-%d", p.nodeID))
-			p.pendingDevice.occurredAt = time.Now().UTC().Format(time.RFC3339Nano)
-		} else {
-			p.pendingDevice = nil
-		}
+		p.pendingDevice = p.pendingDevice.next
 	}
 	p.deviceMu.Unlock()
+}
+
+func (p *DevicePlatformControlPlane) newDeviceReport(devices map[int][]string) *deviceReport {
+	return &deviceReport{
+		key:        platformclient.NewTelemetryKey(),
+		occurredAt: time.Now().UTC().Format(time.RFC3339Nano),
+		devices:    devices,
+	}
 }
 
 func cloneDeviceMap(input map[int][]string) map[int][]string {

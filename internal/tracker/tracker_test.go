@@ -4,6 +4,21 @@ import (
 	"testing"
 )
 
+func BenchmarkProcess4096Users(b *testing.B) {
+	tr := New()
+	traffic := make(map[int][2]int64, 4096)
+	alive := make(map[int]map[string]bool, 4096)
+	for id := 1; id <= 4096; id++ {
+		traffic[id] = [2]int64{100, 200}
+		alive[id] = map[string]bool{"127.0.0.1": true}
+	}
+	tr.Process(traffic, alive, len(alive))
+	b.ReportAllocs()
+	for b.Loop() {
+		tr.Process(traffic, alive, len(alive))
+	}
+}
+
 func TestProcess_InitialTraffic(t *testing.T) {
 	tr := New()
 	cumTraffic := map[int][2]int64{
@@ -228,5 +243,30 @@ func TestTrafficAccumulation(t *testing.T) {
 	// Total: 100+200+50 = 350 upload, 200+300+100 = 600 download
 	if flushed[1] != [2]int64{350, 600} {
 		t.Errorf("accumulated: got %v, want [350,600]", flushed[1])
+	}
+}
+
+func TestDevicePresenceRefreshesIndependentlyOfTelemetry(t *testing.T) {
+	tr := New()
+	tr.Process(nil, map[int]map[string]bool{1: {"192.0.2.1": true}}, 1)
+	first := tr.FlushAliveIPs()
+	for range 2 {
+		devices := tr.DevicePresence()
+		if len(devices[1]) != 1 || devices[1][0] != "192.0.2.1" {
+			t.Fatalf("active device presence = %v", devices)
+		}
+	}
+	if tr.FlushAliveIPs() != nil {
+		t.Fatal("unchanged normal telemetry should remain deduplicated")
+	}
+	tr.Process(nil, nil, 0)
+	if devices := tr.DevicePresence(); devices == nil || len(devices) != 0 {
+		t.Fatalf("disconnect snapshot = %#v", devices)
+	}
+	if tr.DevicePresence() != nil || tr.FlushAliveIPs() == nil {
+		t.Fatal("idle device retry consumed the telemetry transition")
+	}
+	if len(first[1]) != 1 || first[1][0] != "192.0.2.1" {
+		t.Fatalf("previously returned report was mutated: %v", first)
 	}
 }

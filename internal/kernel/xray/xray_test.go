@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 
@@ -10,10 +11,15 @@ import (
 	"github.com/ClaraCora/CPanelde/internal/kernel"
 	"github.com/ClaraCora/CPanelde/internal/model"
 	appstats "github.com/xtls/xray-core/app/stats"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	xrayCore "github.com/xtls/xray-core/core"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
+	"github.com/xtls/xray-core/features/routing"
+	routeSession "github.com/xtls/xray-core/features/routing/session"
 	xraystats "github.com/xtls/xray-core/features/stats"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/proxy/vless"
 	"golang.org/x/time/rate"
 )
 
@@ -289,4 +295,68 @@ func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 	if x.IsRunning() {
 		t.Fatal("expected xray to stop when last user is removed")
 	}
+}
+
+func TestRunningXrayRoleAndCredentialUpdates(t *testing.T) {
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	x := New(config.KernelConfig{Type: "xray", LogLevel: "error"})
+	node := &model.NodeSpec{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port,
+		RouteProfiles: map[string]model.RouteProfile{"admin": {DefaultOutboundTag: "direct"}, "member": {DefaultOutboundTag: "block"}},
+	}
+	user := model.UserSpec{ID: 1, UUID: "aaaaaaaa-1111-2222-3333-444444444444"}
+	if err := x.Start(node, []model.UserSpec{user}, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	defer x.Stop()
+	instance := x.instance
+	um, err := x.getUserManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(u model.UserSpec, tag string) {
+		t.Helper()
+		if x.instance != instance {
+			t.Fatal("user update replaced running instance")
+		}
+		account := um.GetUser(context.Background(), userEmail(u.ID))
+		if account == nil || account.Account.(*vless.MemoryAccount).ID.String() != u.UUID {
+			t.Fatalf("wrong credential for user %d", u.ID)
+		}
+		ctx := &routeSession.Context{Inbound: &session.Inbound{User: account}, Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("example.org"), 443)}}
+		route, err := instance.GetFeature(routing.RouterType()).(routing.Router).PickRoute(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route.GetOutboundTag() != tag || route.GetUser() != account.Email {
+			t.Fatalf("got outbound %s user %s, want %s for %s", route.GetOutboundTag(), route.GetUser(), tag, account.Email)
+		}
+	}
+	check(user, "block")
+	user.RouteScope = "admin"
+	if _, _, err := x.UpdateUsers([]model.UserSpec{user}); err != nil {
+		t.Fatal(err)
+	}
+	check(user, "direct")
+	user.UUID = "aaaaaaaa-1111-2222-3333-555555555555"
+	if _, err := x.AddUsers([]model.UserSpec{user}); err != nil {
+		t.Fatal(err)
+	}
+	check(user, "direct")
+	added := model.UserSpec{ID: 2, UUID: "bbbbbbbb-1111-2222-3333-444444444444"}
+	if n, err := x.AddUsers([]model.UserSpec{added}); n != 1 || err != nil {
+		t.Fatalf("add new member = %d, %v", n, err)
+	}
+	check(added, "block")
+	invalid := added
+	invalid.UUID = ""
+	if _, _, err := x.UpdateUsers([]model.UserSpec{invalid}); err == nil {
+		t.Fatal("invalid credentials accepted")
+	}
+	check(added, "block")
+	check(user, "direct")
 }

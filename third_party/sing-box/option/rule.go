@@ -71,6 +71,7 @@ type RawDefaultRule struct {
 	IPVersion                int                                                                         `json:"ip_version,omitempty"`
 	Network                  badoption.Listable[string]                                                  `json:"network,omitempty"`
 	AuthUser                 badoption.Listable[string]                                                  `json:"auth_user,omitempty"`
+	AuthUserScope            string                                                                      `json:"auth_user_scope,omitempty"`
 	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty"`
 	Client                   badoption.Listable[string]                                                  `json:"client,omitempty"`
 	Domain                   badoption.Listable[string]                                                  `json:"domain,omitempty"`

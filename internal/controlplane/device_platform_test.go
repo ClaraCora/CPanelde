@@ -171,3 +171,27 @@ func TestDevicePlatformControlPlaneRejectsMismatchedNode(t *testing.T) {
 		t.Fatal("expected mismatched node error")
 	}
 }
+
+func TestDeviceRetryDropsSupersededSnapshot(t *testing.T) {
+	var keys, bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		bodies = append(bodies, string(body))
+		if len(keys) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_, _ = io.WriteString(w, `{"data":{}}`)
+	}))
+	defer server.Close()
+	cp := NewDevicePlatformControlPlane(platformclient.New(server.URL, "token"), 12, config.KernelConfig{}, 60, 60, nil, nil)
+	original := map[int][]string{9: {"192.0.2.1"}}
+	cp.ReportDevices(nil, original)
+	cp.ReportDevices(nil, map[int][]string{9: {"192.0.2.2"}})
+	cp.ReportDevices(nil, original)
+	cp.ReportDevices(nil, nil)
+	if len(keys) != 3 || keys[0] == "" || keys[1] != keys[0] || keys[2] != keys[0] ||
+		bodies[1] != bodies[0] || bodies[2] != bodies[0] {
+		t.Fatalf("unexpected device retry requests: keys %v, bodies %v", keys, bodies)
+	}
+}

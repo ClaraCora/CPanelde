@@ -15,7 +15,7 @@ SCRIPT=(Path(__file__).resolve().parents[2]/'packaging/offline/upgrade.sh.in').r
 class OfflineTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix='corade-offline-test-')
-        self.root=Path(self.temp.name)
+        self.root=Path(self.temp.name).resolve()
         self.package=self.root/'package'; self.release=self.package/'release'
         self.bin=self.root/'installed'; self.conf=self.root/'config'; self.mock=self.root/'mock'
         for p in [self.release,self.bin,self.conf,self.mock,self.root/'systemd']:
@@ -77,12 +77,13 @@ esac
 '''
         self.mock_bin('systemctl',manager)
         self.mock_bin('rc-service',manager)
+        self.env['FIXTURE_REAL_MV']=shutil.which('mv')
         self.mock_bin('mv','''
 case "$*" in
   *"/coradectl "*)
     if [ "${FAIL_CLI_SWAP:-0}" = 1 ] && [ ! -e "$FIXTURE/swap-failed" ]; then touch "$FIXTURE/swap-failed"; exit 1; fi ;;
 esac
-exec /usr/bin/mv "$@"
+exec "$FIXTURE_REAL_MV" "$@"
 ''')
 
     def openssl(self,*args):

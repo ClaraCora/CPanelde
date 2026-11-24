@@ -20,14 +20,18 @@ import (
 	singlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/naive"
+	"github.com/sagernet/sing-box/transport/trojan"
+	"github.com/sagernet/sing-vmess"
+	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common/auth"
+	metadata "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/net/proxy"
 )
 
 // Exercise the actual listener handshake path concurrently with user replacement.
 // Kernel-level locking alone cannot protect authentication in listener goroutines.
 func TestProxyAuthenticationDuringUserHotSwap(t *testing.T) {
-	for _, protocol := range []string{"socks", "http"} {
+	for _, protocol := range []string{"socks", "http", "vmess", "vless", "trojan"} {
 		t.Run(protocol, func(t *testing.T) {
 			target, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -91,7 +95,28 @@ func TestProxyAuthenticationDuringUserHotSwap(t *testing.T) {
 				}
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-				if protocol == "http" {
+				switch protocol {
+				case "vmess":
+					client, err := vmess.NewClient(user, "auto", 0)
+					if err != nil {
+						return err
+					}
+					conn = client.DialEarlyConn(conn, metadata.SocksaddrFromNet(target.Addr()))
+					reader = conn
+				case "vless":
+					client, err := vless.NewClient(user, "", singlog.NewNOPFactory().NewLogger("test"))
+					if err != nil {
+						return err
+					}
+					conn, err = client.DialEarlyConn(conn, metadata.SocksaddrFromNet(target.Addr()))
+					if err != nil {
+						return err
+					}
+					reader = conn
+				case "trojan":
+					conn = trojan.NewClientConn(conn, trojan.Key(user), metadata.SocksaddrFromNet(target.Addr()))
+					reader = conn
+				case "http":
 					credential := base64.StdEncoding.EncodeToString([]byte(user + ":" + user))
 					if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", target.Addr(), target.Addr(), credential); err != nil {
 						return err
@@ -132,7 +157,11 @@ func TestProxyAuthenticationDuringUserHotSwap(t *testing.T) {
 				defer work.Done()
 				<-start
 				for index := range 200 {
-					if _, _, err := k.UpdateUsers(users(fmt.Sprintf("rotating-%d", index%2))); err != nil {
+					members := users(fmt.Sprintf("rotating-%d", index%2))
+					if index%2 == 0 {
+						members[0], members[1] = members[1], members[0]
+					}
+					if _, _, err := k.UpdateUsers(members); err != nil {
 						failures <- err
 						return
 					}
@@ -156,6 +185,10 @@ func TestProxyAuthenticationDuringUserHotSwap(t *testing.T) {
 			close(failures)
 			for err := range failures {
 				t.Error(err)
+			}
+			traffic, _, _, err := k.GetUserTraffic(context.Background())
+			if err != nil || traffic[1][0] == 0 || traffic[1][1] == 0 || traffic[2] != [2]int64{} {
+				t.Fatalf("traffic attributed to wrong user: %v, %v", traffic, err)
 			}
 			if _, _, err := k.UpdateUsers(users("current-user")); err != nil {
 				t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ClaraCora/CPanelde/internal/config"
+	"github.com/ClaraCora/CPanelde/internal/controlsecurity"
 	"github.com/ClaraCora/CPanelde/internal/deviceplatform"
 	"github.com/ClaraCora/CPanelde/internal/nlog"
 	"github.com/ClaraCora/CPanelde/internal/service"
@@ -73,11 +74,12 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"ok"}`))
 		})
-		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		healthSrv = server
 		healthPort = port
 		go func() {
 			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
-			if err := healthSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 				nlog.Core().Warn("health check server stopped", "error", err)
 			}
 		}()
@@ -158,7 +160,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			go func() {
 				defer wg.Done()
 				if instanceCfg.IsDevicePlatform() {
-					nlog.Core().Info("starting device platform instance", "instance", instanceCfg.InstanceID, "control_url", instanceCfg.Control.URL)
+					nlog.Core().Info("starting device platform instance", "instance", instanceCfg.InstanceID, "control_url", controlsecurity.RedactedURL(instanceCfg.Control.URL))
 					orch := deviceplatform.New(instanceCfg, version)
 					if err := orch.Run(ctx); err != nil {
 						nlog.Core().Error("device platform instance exited with error", "instance", instanceCfg.InstanceID, "error", err)

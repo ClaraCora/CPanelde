@@ -1,22 +1,34 @@
 package vmess
 
 import (
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 )
 
 func (h *Inbound) UpdateUsers(users []option.VMessUser) error {
-	h.users = users
-	return h.service.UpdateUsers(common.MapIndexed(h.users, func(index int, it option.VMessUser) int {
-		return index
-	}), common.Map(h.users, func(it option.VMessUser) string {
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
+	return h.updateUsersLocked(users)
+}
+
+func (h *Inbound) updateUsersLocked(users []option.VMessUser) error {
+	err := h.service.UpdateUsers(common.MapIndexed(users, func(index int, u option.VMessUser) adapter.InboundUser {
+		return adapter.InboundUser{Index: index, Name: u.Name}
+	}), common.Map(users, func(it option.VMessUser) string {
 		return it.UUID
-	}), common.Map(h.users, func(it option.VMessUser) int {
+	}), common.Map(users, func(it option.VMessUser) int {
 		return it.AlterId
 	}))
+	if err == nil {
+		h.users = append([]option.VMessUser(nil), users...)
+	}
+	return err
 }
 
 func (h *Inbound) DelUsers(uuids []string) error {
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
 	toDelete := make(map[string]struct{})
 	for _, uuid := range uuids {
 		toDelete[uuid] = struct{}{}
@@ -27,16 +39,5 @@ func (h *Inbound) DelUsers(uuids []string) error {
 			remaining = append(remaining, user)
 		}
 	}
-	h.users = remaining
-	err := h.service.UpdateUsers(
-		common.MapIndexed(h.users, func(index int, it option.VMessUser) int {
-			return index
-		}),
-		common.Map(h.users, func(it option.VMessUser) string {
-			return it.UUID
-		}),
-		common.Map(h.users, func(it option.VMessUser) int {
-			return it.AlterId
-		}))
-	return err
+	return h.updateUsersLocked(remaining)
 }

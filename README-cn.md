@@ -44,7 +44,7 @@ systemd 日志由 journal 保存。Alpine/OpenRC 的运行日志位于 `/var/log
 
 ## 手工构建
 
-需要 Go 1.27.3 或以上已修补版本：
+需要 Go 1.27.4 或以上已修补版本：
 
 ```bash
 git clone https://github.com/ClaraCora/CPanelde.git

@@ -205,7 +205,7 @@ func (c *Client) SendUpgradeResult(ctx context.Context, taskID, status, version,
 
 func (c *Client) SendTelemetry(ctx context.Context, key string, batch TelemetryBatch) error {
 	if key == "" {
-		key = NewIdempotencyKey("tel")
+		key = NewTelemetryKey()
 	}
 	if c.v2 != nil {
 		events := make([]map[string]any, 0, len(batch.Events))
@@ -222,6 +222,20 @@ func (c *Client) Metrics() (success, failure uint64) {
 }
 
 func (c *Client) Token() string { return c.token }
+
+var telemetryPrefix = func() string {
+	var stream [16]byte
+	rand.Read(stream[:])
+	return "t2-" + hex.EncodeToString(stream[:]) + "-"
+}()
+
+var telemetrySequence atomic.Uint64
+
+// NewTelemetryKey identifies a new logical batch. Keep this key with its
+// payload across retries so both legacy panels and bitmap receipts deduplicate it.
+func NewTelemetryKey() string {
+	return telemetryPrefix + strconv.FormatUint(telemetrySequence.Add(1), 10)
+}
 
 func NewIdempotencyKey(prefix string) string {
 	random := make([]byte, 12)
@@ -260,7 +274,7 @@ func (c *Client) request(ctx context.Context, method, path string, payload any, 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.failure.Add(1)
-		return err
+		return controlsecurity.RedactError(err, c.token)
 	}
 	defer drainAndClose(resp.Body)
 
@@ -316,7 +330,7 @@ func (c *Client) requestV2(ctx context.Context, method, path string, payload, ta
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			c.failure.Add(1)
-			return err
+			return controlsecurity.RedactError(err)
 		}
 		body, readErr := readLimitedAndClose(resp.Body, 2<<20)
 		if readErr != nil {
@@ -416,7 +430,7 @@ func establishV2Session(ctx context.Context, httpClient *http.Client, endpoint s
 	req.Header.Set("Accept", agentv2.ContentType)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, controlsecurity.RedactError(err)
 	}
 	body, readErr := readLimitedAndClose(resp.Body, 16<<10)
 	if readErr != nil {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ClaraCora/CPanelde/internal/config"
+	"github.com/ClaraCora/CPanelde/internal/controlsecurity"
 	"gopkg.in/yaml.v3"
 )
 
@@ -122,6 +123,7 @@ type instanceSummary struct {
 	Mode       string `json:"mode"`
 	NodeID     *int   `json:"node_id"`
 	MachineID  *int   `json:"machine_id"`
+	DeviceID   string `json:"device_id,omitempty"`
 	HealthPort int    `json:"health_port"`
 }
 
@@ -317,7 +319,7 @@ func runService(args []string) error {
 func runHealth() error {
 	h := instanceAwareHealth()
 	fmt.Println(h)
-	if h == "down" {
+	if h == "down" || h == "unknown" {
 		return errors.New("health check failed")
 	}
 	return nil
@@ -404,12 +406,6 @@ func runUpgrade(args []string) error {
 	}
 
 	fmt.Println("Starting upgrade...")
-	resolved, err := resolveSignedReleaseVersion(version)
-	if err != nil {
-		return fmt.Errorf("resolve authenticated release: %w", err)
-	}
-	version = resolved
-
 	binaryDir := filepath.Dir(defaultBinaryPath)
 	cliDir := filepath.Dir(defaultCLIPath)
 	binaryStage, err := os.MkdirTemp(binaryDir, ".corade-upgrade-*")
@@ -422,6 +418,11 @@ func runUpgrade(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(cliStage)
+	manifest, resolved, err := downloadReleaseMetadata(binaryStage, version)
+	if err != nil {
+		return fmt.Errorf("resolve authenticated release: %w", err)
+	}
+	version = resolved
 	newBinary := filepath.Join(binaryStage, "corade")
 	newCLI := filepath.Join(cliStage, "coradectl")
 
@@ -431,12 +432,12 @@ func runUpgrade(args []string) error {
 	cliURL := resolveDownloadURL(cliArtifact, version)
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadVerifiedArtifact(binaryArtifact, version, newBinary); err != nil {
+	if err := downloadVerifiedArtifact(manifest, binaryArtifact, version, newBinary); err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadVerifiedArtifact(cliArtifact, version, newCLI); err != nil {
+	if err := downloadVerifiedArtifact(manifest, cliArtifact, version, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download coradectl: %w", err)
 	}
@@ -456,16 +457,26 @@ func runUpgrade(args []string) error {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("coradectl version check failed: %s", string(out)))
 	}
 
-	// Backup existing binaries
+	// Serialize with the online and offline installers before reading installed files.
+	const lockDir = "/run/lock/corade-offline-upgrade.lock"
+	if err := os.MkdirAll(filepath.Dir(lockDir), 0755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(lockDir, 0700); err != nil {
+		return fmt.Errorf("acquire upgrade lock %s: %w", lockDir, err)
+	}
+	defer os.Remove(lockDir)
+
 	backupBinary := defaultBinaryPath + ".bak"
 	backupCLI := defaultCLIPath + ".bak"
-	// Backup existing binaries
-	if fileExists(defaultBinaryPath) {
+	hadBinary := fileExists(defaultBinaryPath)
+	hadCLI := fileExists(defaultCLIPath)
+	if hadBinary {
 		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
 		}
 	}
-	if fileExists(defaultCLIPath) {
+	if hadCLI {
 		if err := copyFile(defaultCLIPath, backupCLI); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup coradectl: %w", err))
 		}
@@ -476,16 +487,8 @@ func runUpgrade(args []string) error {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("replace binary: %w", err))
 	}
 	if err := os.Rename(newCLI, defaultCLIPath); err != nil {
-		if fileExists(backupBinary) {
-			os.Rename(backupBinary, defaultBinaryPath)
-		}
-		os.Remove(newCLI)
-		return fmt.Errorf("replace coradectl: %w", err)
+		return errors.Join(fmt.Errorf("replace coradectl: %w", err), restoreExecutable(defaultBinaryPath, backupBinary, hadBinary))
 	}
-
-	// Recreate /usr/bin/coradectl symlink
-	os.Remove("/usr/bin/coradectl")
-	os.Symlink(defaultCLIPath, "/usr/bin/coradectl")
 
 	// Restart service
 	fmt.Println("Restarting service...")
@@ -496,35 +499,36 @@ func runUpgrade(args []string) error {
 	}
 	if restartErr != nil {
 		fmt.Println("Restart failed, rolling back...")
-		rollbackOK := true
-		if fileExists(backupBinary) {
-			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
-				fmt.Printf("Warning: rollback binary failed: %v\n", e)
-				rollbackOK = false
-			}
-		}
-		if fileExists(backupCLI) {
-			if e := os.Rename(backupCLI, defaultCLIPath); e != nil {
-				fmt.Printf("Warning: rollback coradectl failed: %v\n", e)
-				rollbackOK = false
-			}
+		binaryErr := restoreExecutable(defaultBinaryPath, backupBinary, hadBinary)
+		cliErr := restoreExecutable(defaultCLIPath, backupCLI, hadCLI)
+		if binaryErr != nil || !hadBinary {
+			return errors.Join(restartErr, binaryErr, cliErr)
 		}
 		runManagedServiceAction("reload-manager")
 		if e := runManagedServiceAction("restart"); e != nil {
-			return fmt.Errorf("upgrade and rollback restart both failed: %w", e)
+			return errors.Join(restartErr, cliErr, fmt.Errorf("rollback restart: %w", e))
 		}
 		if e := waitForManagedServiceHealthy(30 * time.Second); e != nil {
-			return fmt.Errorf("upgrade failed and the restored Agent is unhealthy: %w", e)
+			return errors.Join(restartErr, cliErr, fmt.Errorf("restored Agent unhealthy: %w", e))
 		}
-		if rollbackOK {
-			return fmt.Errorf("upgrade failed: %v; rolled back successfully", restartErr)
+		if cliErr != nil {
+			return errors.Join(restartErr, cliErr)
 		}
-		return errors.New("upgrade failed: partial rollback, check binary state manually")
+		return fmt.Errorf("upgrade failed: %v; rolled back successfully", restartErr)
+	}
+
+	// Keep administrator-managed commands and existing shortcuts in place.
+	if err := os.Symlink(defaultCLIPath, "/usr/bin/coradectl"); err != nil && !errors.Is(err, os.ErrExist) {
+		fmt.Fprintf(os.Stderr, "could not create coradectl shortcut: %v\n", err)
 	}
 
 	// Clean up backups
-	os.Remove(backupBinary)
-	os.Remove(backupCLI)
+	if hadBinary {
+		os.Remove(backupBinary)
+	}
+	if hadCLI {
+		os.Remove(backupCLI)
+	}
 
 	// Update install-meta.json
 	newVer := "unknown"
@@ -658,16 +662,15 @@ func downloadFileBounded(url, dest string, limit int64) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	written, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
 	if written > limit {
 		return errors.New("release download exceeds size limit")
 	}
-	return err
-}
-
-func downloadVerifiedArtifact(artifact, version, destination string) error {
-	return downloadSignedArtifact(artifact, version, destination)
+	return closeErr
 }
 
 func cleanupFiles(a, b string, err error) error {
@@ -681,12 +684,41 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+func restoreExecutable(path, backup string, previouslyInstalled bool) error {
+	if previouslyInstalled {
+		return os.Rename(backup, path)
+	}
+	return os.Remove(path)
+}
+
 func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
+	input, err := os.Open(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o755)
+	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	// Keep the last complete backup until the new copy has closed successfully.
+	output, err := os.CreateTemp(filepath.Dir(dst), ".corade-backup-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(output.Name())
+	_, err = io.Copy(output, input)
+	if err == nil {
+		err = output.Chmod(info.Mode().Perm())
+	}
+	closeErr := output.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(output.Name(), dst)
 }
 
 func runCommand(name string, args ...string) error {
@@ -785,6 +817,9 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	if err != nil {
 		return err
 	}
+	if err := checkLegacyBindingConfig(root); err != nil {
+		return err
+	}
 	instances := normalizeRootInstances(root)
 	if len(instances) == 0 {
 		return errors.New("no instances configured")
@@ -825,6 +860,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	if len(kept) == 0 {
 		// Last binding removed — stop the service to prevent crash-loop
 		root.Instances = nil
+		root.Config.Panel = config.PanelConfig{}
 		if err := writeRootConfig(defaultConfigPath, root); err != nil {
 			return err
 		}
@@ -868,14 +904,21 @@ func loadWritableRootConfig(path string) (*config.RootConfig, error) {
 	if err := yaml.Unmarshal(data, rc); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if len(rc.Instances) == 0 {
-		legacy := &config.Config{}
-		if err := yaml.Unmarshal(data, legacy); err != nil {
-			return nil, fmt.Errorf("parse legacy config: %w", err)
-		}
-		rc.Config = *legacy
-	}
 	return rc, nil
+}
+
+// The legacy binding writer cannot represent a running device-platform or
+// standalone installation. Reject the mixed layout before touching any file.
+func checkLegacyBindingConfig(root *config.RootConfig) error {
+	if root.Control != (config.ControlConfig{}) || root.IsStandalone() {
+		return errors.New("legacy bindings cannot be combined with device-platform or standalone configuration")
+	}
+	for _, inst := range root.Instances {
+		if inst.Control != (config.ControlConfig{}) || inst.IsStandalone() {
+			return errors.New("legacy bindings cannot be combined with device-platform or standalone configuration")
+		}
+	}
+	return nil
 }
 
 func normalizeRootInstances(root *config.RootConfig) []config.Config {
@@ -891,9 +934,6 @@ func normalizeRootInstances(root *config.RootConfig) []config.Config {
 
 func writeRootConfig(path string, root *config.RootConfig) error {
 	instances := root.Instances
-	if len(instances) == 0 && root.Config.Panel.URL != "" {
-		instances = []config.Config{root.Config}
-	}
 	out := fileRootConfig{Instances: make([]fileInstance, 0, len(instances))}
 
 	// Preserve top-level shared settings so instances can inherit them.
@@ -1037,6 +1077,12 @@ func writeInstallMeta(path string, root *config.RootConfig) error {
 }
 
 func instanceMode(inst config.Config) string {
+	if inst.IsDevicePlatform() {
+		return "device-platform"
+	}
+	if inst.IsStandalone() {
+		return "standalone"
+	}
 	if inst.IsMachineMode() {
 		return "machine"
 	}
@@ -1063,8 +1109,8 @@ func collectRowsFromMeta() ([]instanceRow, error) {
 		rows = append(rows, instanceRow{
 			ID:      inst.ID,
 			Mode:    inst.Mode,
-			Panel:   inst.PanelURL,
-			Target:  formatTarget(inst.NodeID, inst.MachineID),
+			Panel:   controlsecurity.RedactedURL(inst.PanelURL),
+			Target:  formatTarget(inst.NodeID, inst.MachineID, inst.DeviceID),
 			Service: serviceStatus,
 			Health:  healthStatus,
 		})
@@ -1086,15 +1132,15 @@ func collectRowsFromConfig() ([]instanceRow, error) {
 	healthStatus := healthStatus()
 	rows := make([]instanceRow, 0, len(instances))
 	for _, inst := range instances {
-		mode := "node"
-		if inst.IsMachineMode() {
-			mode = "machine"
+		endpoint := inst.Panel.URL
+		if inst.IsDevicePlatform() {
+			endpoint = inst.Control.URL
 		}
 		rows = append(rows, instanceRow{
 			ID:      inst.InstanceID,
-			Mode:    mode,
-			Panel:   inst.Panel.URL,
-			Target:  formatTarget(intPtr(inst.Panel.NodeID), machineIDPtr(inst)),
+			Mode:    instanceMode(*inst),
+			Panel:   controlsecurity.RedactedURL(endpoint),
+			Target:  formatTarget(intPtr(inst.Panel.NodeID), machineIDPtr(inst), inst.Control.MachineID),
 			Service: serviceStatus,
 			Health:  healthStatus,
 		})
@@ -1125,31 +1171,9 @@ func healthStatus() string {
 }
 
 func instanceAwareHealth() string {
-	port := 0
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
-		for _, inst := range meta.Instances {
-			if inst.HealthPort > 0 {
-				port = inst.HealthPort
-				break
-			}
-		}
-	}
-	if port == 0 {
-		if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
-			// Check top-level health_port first (inherited by all instances)
-			if root.HealthPort > 0 {
-				port = root.HealthPort
-			}
-			if port == 0 {
-				instances, _ := root.NormalizeInstances()
-				for _, inst := range instances {
-					if inst.HealthPort > 0 {
-						port = inst.HealthPort
-						break
-					}
-				}
-			}
-		}
+	port, err := configuredHealthPort(defaultConfigPath)
+	if err != nil {
+		return "unknown"
 	}
 	if port == 0 {
 		return "disabled"
@@ -1167,7 +1191,10 @@ func instanceAwareHealth() string {
 	return "down"
 }
 
-func formatTarget(nodeID *int, machineID *int) string {
+func formatTarget(nodeID *int, machineID *int, deviceID string) string {
+	if deviceID != "" {
+		return "machine_id=" + deviceID
+	}
 	if nodeID != nil && *nodeID > 0 {
 		return fmt.Sprintf("node_id=%d", *nodeID)
 	}
@@ -1187,7 +1214,11 @@ func intPtr(v int) *int {
 
 func latestInstanceID(instances []*config.Config) string {
 	if len(instances) > 0 {
-		id, _ := instances[len(instances)-1].AutoInstanceID()
+		last := instances[len(instances)-1]
+		if last.InstanceID != "" {
+			return last.InstanceID
+		}
+		id, _ := last.AutoInstanceID()
 		return id
 	}
 	return ""
@@ -1325,7 +1356,7 @@ func runConfigInit(args []string) error {
 		}
 	}
 
-	if mode == "" {
+	if mode != "node" && mode != "machine" {
 		return errors.New("--mode is required (node or machine)")
 	}
 	if panelURL == "" {
@@ -1391,7 +1422,14 @@ func runConfigInit(args []string) error {
 	root := &config.RootConfig{}
 	hasExisting := false
 	if configIn != "" {
-		if loaded, loadErr := loadWritableRootConfig(configIn); loadErr == nil {
+		loaded, loadErr := loadWritableRootConfig(configIn)
+		if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+			return loadErr
+		}
+		if loadErr == nil {
+			if err := checkLegacyBindingConfig(loaded); err != nil {
+				return err
+			}
 			root = loaded
 			hasExisting = len(root.Instances) > 0 || root.Config.Panel.URL != "" || root.Config.Kernel.Type != ""
 		}
@@ -1506,27 +1544,39 @@ func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latest
 		ver = "unknown"
 	}
 	instances := normalizeRootInstances(root)
+	if len(instances) == 0 && (root.IsDevicePlatform() || root.IsStandalone()) {
+		instances = []config.Config{root.Config}
+	}
 	items := make([]instanceSummary, 0, len(instances))
 	for _, inst := range instances {
-		id, err := inst.AutoInstanceID()
-		if err != nil {
-			return err
+		id := inst.InstanceID
+		if id == "" {
+			var err error
+			id, err = inst.AutoInstanceID()
+			if err != nil {
+				return err
+			}
 		}
-		if latestID == "" {
-			latestID = id
+		endpoint := inst.Panel.URL
+		if inst.IsDevicePlatform() {
+			endpoint = inst.Control.URL
 		}
 		item := instanceSummary{
 			ID:         id,
-			PanelURL:   inst.Panel.URL,
+			PanelURL:   controlsecurity.RedactedURL(endpoint),
 			Mode:       instanceMode(inst),
 			NodeID:     intPtr(inst.Panel.NodeID),
 			MachineID:  machineIDPtr(&inst),
+			DeviceID:   inst.Control.MachineID,
 			HealthPort: inst.HealthPort,
 		}
 		if item.Mode == "machine" {
 			item.NodeID = nil
 		}
 		items = append(items, item)
+	}
+	if latestID == "" && len(items) > 0 {
+		latestID = items[len(items)-1].ID
 	}
 	meta := installMeta{
 		ConfigMode:       "instances",
@@ -1555,25 +1605,31 @@ func runConfigHealthPort(args []string) error {
 			cfgPath = args[i]
 		}
 	}
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return nil // file not found → no health port
-	}
-	root := &config.RootConfig{}
-	if err := yaml.Unmarshal(data, root); err != nil {
+	port, err := configuredHealthPort(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	// Check instances first, then legacy top-level.
-	if len(root.Instances) > 0 {
-		for _, inst := range root.Instances {
-			if inst.HealthPort > 0 {
-				fmt.Println(inst.HealthPort)
-				return nil
-			}
-		}
+	if err != nil {
+		return err
 	}
-	if root.Config.HealthPort > 0 {
-		fmt.Println(root.Config.HealthPort)
+	if port > 0 {
+		fmt.Println(port)
 	}
 	return nil
+}
+
+// corade starts one health listener, using the first configured instance.
+func configuredHealthPort(path string) (int, error) {
+	root, err := loadWritableRootConfig(path)
+	if err != nil {
+		return 0, err
+	}
+	port := root.HealthPort
+	if len(root.Instances) > 0 {
+		port = root.Instances[0].HealthPort
+	}
+	if port < 0 || port > 65535 {
+		return 0, fmt.Errorf("invalid health port: %d", port)
+	}
+	return port, nil
 }

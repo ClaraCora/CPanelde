@@ -28,19 +28,19 @@ func TestBuildRoutingForUsersScopesProfiles(t *testing.T) {
 	routing := buildRoutingForUsers(&model.NodeSpec{RouteProfiles: map[string]model.RouteProfile{
 		"admin":  {CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{DomainSuffixes: []string{"admin.example"}}, Action: model.RouteAction{Type: "direct"}}}},
 		"member": {CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{DomainSuffixes: []string{"member.example"}}, Action: model.RouteAction{Type: "block"}}}},
-	}}, nil, []model.UserSpec{{ID: 1, RouteScope: "admin"}, {ID: 2, RouteScope: "member"}})
+	}}, nil)
 	rules, ok := routing["rules"].([]M)
 	if !ok {
 		t.Fatalf("rules type = %T", routing["rules"])
 	}
 	var admin, member bool
 	for _, rule := range rules {
-		users, _ := rule["user"].([]string)
+		attrs, _ := rule["attrs"].(map[string]string)
 		domain, _ := rule["domain"].([]string)
-		if len(users) == 1 && users[0] == "user@1" && len(domain) == 1 {
+		if attrs[routeScopeAttribute] == "^admin$" && len(domain) == 1 {
 			admin = true
 		}
-		if len(users) == 1 && users[0] == "user@2" && len(domain) == 1 {
+		if attrs[routeScopeAttribute] == "^member$" && len(domain) == 1 {
 			member = true
 		}
 	}
@@ -56,7 +56,7 @@ func TestBuildRoutingForUsersScopesProfiles(t *testing.T) {
 func TestBuildRoutingForUsersUsesConfiguredDefaultOutbound(t *testing.T) {
 	routing := buildRoutingForUsers(&model.NodeSpec{DefaultOutboundTag: "warp", RouteProfiles: map[string]model.RouteProfile{
 		"admin": {CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{DomainSuffixes: []string{"admin.example"}}, Action: model.RouteAction{Type: "direct"}}}},
-	}}, nil, []model.UserSpec{{ID: 1, RouteScope: "admin"}})
+	}}, nil)
 	rules := routing["rules"].([]M)
 	last := rules[len(rules)-1]
 	if last["outboundTag"] != "warp" {

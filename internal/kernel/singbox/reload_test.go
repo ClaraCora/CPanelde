@@ -11,6 +11,7 @@ import (
 	"github.com/ClaraCora/CPanelde/internal/kernel"
 	"github.com/ClaraCora/CPanelde/internal/model"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/service"
 	"golang.org/x/net/proxy"
 )
@@ -167,4 +168,57 @@ func TestReloadRebindsChainBeforeRemovingOldUpstream(t *testing.T) {
 	if !exists || len(chain.Dependencies()) != 1 || chain.Dependencies()[0] != "upstream-b" {
 		t.Fatal("running chain retained its old upstream")
 	}
+}
+
+func TestRunningSingBoxRoleUpdates(t *testing.T) {
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	k := New(config.KernelConfig{Type: "singbox", LogLevel: "error"})
+	node := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: port,
+		RouteProfiles: map[string]model.RouteProfile{"admin": {DefaultOutboundTag: "direct"}, "member": {DefaultOutboundTag: "block"}},
+	}
+	user := model.UserSpec{ID: 1, UUID: "role-test-user"}
+	if err := k.Start(node, []model.UserSpec{user}, kernel.TLSCert{}); err != nil {
+		t.Fatal(err)
+	}
+	defer k.Stop()
+	r := service.FromContext[adapter.Router](k.ctx)
+	check := func(u model.UserSpec, want string) {
+		t.Helper()
+		if service.FromContext[adapter.Router](k.ctx) != r {
+			t.Fatal("user update replaced router")
+		}
+		for _, current := range r.Rules() {
+			if current.Match(&adapter.InboundContext{Network: "tcp", User: u.UUID}) {
+				if act, ok := current.Action().(*rule.RuleActionRoute); ok {
+					if act.Outbound != want {
+						t.Fatalf("role rule sent user %d to %s, want %s", u.ID, act.Outbound, want)
+					}
+					return
+				}
+			}
+		}
+		if want != "" {
+			t.Fatalf("missing role rule for user %d", u.ID)
+		}
+	}
+	check(user, "block")
+	user.RouteScope = "admin"
+	if _, _, err := k.UpdateUsers([]model.UserSpec{user}); err != nil {
+		t.Fatal(err)
+	}
+	check(user, "direct")
+	old := user
+	user.UUID = "rotated-test-user"
+	added := model.UserSpec{ID: 2, UUID: "another-role-test-user"}
+	if n, err := k.AddUsers([]model.UserSpec{user, added}); n != 1 || err != nil {
+		t.Fatalf("add and rotate = %d %v", n, err)
+	}
+	check(old, "")
+	check(user, "direct")
+	check(added, "block")
 }

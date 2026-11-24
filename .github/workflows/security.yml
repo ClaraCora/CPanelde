@@ -33,8 +33,15 @@ jobs:
           go vet ./...
           go mod verify
           go test -race ./...
-          go test -race github.com/sagernet/sing-box/transport/v2rayhttp
+          go test -race github.com/sagernet/sing-box/transport/v2rayhttp github.com/sagernet/sing-vmess/...
           go test -tags with_quic,with_utls,with_wireguard,with_acme,with_clash_api ./...
+      - name: Test QUIC and Shadowsocks account updates with the race detector
+        run: |
+          go test -race -tags with_quic,with_utls,with_wireguard,with_acme,with_clash_api \
+            github.com/sagernet/sing-quic/{tuic,hysteria2} \
+            github.com/sagernet/sing-shadowsocks/{shadowaead,shadowaead_2022} \
+            github.com/sagernet/sing-box/protocol/{tuic,hysteria2,shadowsocks} \
+            ./internal/kernel/singbox
       - name: Verify signed installer behavior
         run: |
           sh -n install.sh time-sync-check.sh
