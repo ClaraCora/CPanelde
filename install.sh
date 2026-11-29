@@ -165,7 +165,20 @@ CORADE_RELEASE_PUBLIC_KEY
 }
 
 download_release_file() {
-  curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --connect-timeout 10 --max-time 120 --max-filesize "${3:-536870912}" --retry 2 "$1" -o "$2"
+  attempts_left=3
+  while [ "$attempts_left" -gt 0 ]; do
+    download_timeout=120
+    if [ -n "${CORADE_DOWNLOAD_DEADLINE:-}" ]; then
+      case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) return 1 ;; esac
+      remaining=$((CORADE_DOWNLOAD_DEADLINE - $(date +%s)))
+      [ "$remaining" -gt 0 ] || return 124
+      [ "$remaining" -ge 120 ] || download_timeout=$remaining
+    fi
+    curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --connect-timeout 10 --max-time "$download_timeout" --max-filesize "${3:-536870912}" "$1" -o "$2" && return 0
+    attempts_left=$((attempts_left - 1))
+    [ "$attempts_left" -le 0 ] || sleep 1
+  done
+  return 1
 }
 
 verify_download() {
@@ -339,7 +352,9 @@ install_artifacts_and_restart() {
 trap finish_install EXIT
 if [ "$ACTION" = "upgrade" ]; then
   [ -f "$CONFIG_FILE" ] && [ -f "$ENV_FILE" ] && service_file_exists || fail "Corade is not installed; run install first"
+  : "${CORADE_DOWNLOAD_DEADLINE:=$(($(date +%s) + 540))}"
   stage_artifacts
+  [ "$(date +%s)" -lt "$CORADE_DOWNLOAD_DEADLINE" ] || fail "download deadline expired before switching binaries"
   acquire_install_lock
   if [ -x "$STAGED_CLI" ]; then
     HEALTH_PORT=$("$STAGED_CLI" config health-port --config "$CONFIG_FILE") || fail "cannot read the existing health configuration"

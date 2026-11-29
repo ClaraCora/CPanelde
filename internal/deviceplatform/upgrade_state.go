@@ -1,6 +1,7 @@
 package deviceplatform
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,6 +142,30 @@ func loadUpgradeResult(path string) (upgradeResult, error) {
 		result.Message = strings.TrimSpace(string(message))
 	}
 	return result, nil
+}
+
+// Match the task argument as well as the PID so PID reuse cannot prolong a task.
+func upgradeProcessRunning(procDir, resultPath, task string) (bool, error) {
+	data, err := os.ReadFile(resultPath + "." + task + ".pid")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return false, errors.New("invalid installer pid")
+	}
+	cmd, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "cmdline"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	args := bytes.Split(bytes.TrimRight(cmd, "\x00"), []byte{0})
+	return string(args[len(args)-1]) == "corade-upgrade:"+task, nil
 }
 
 func versionsEqual(current, target string) bool {

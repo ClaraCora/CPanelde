@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	jitter "math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +45,7 @@ type Client struct {
 	v2         *V2Credentials
 	sessionMu  sync.Mutex
 	session    v2Session
+	retryAfter atomic.Int64
 	success    atomic.Uint64
 	failure    atomic.Uint64
 }
@@ -207,6 +210,17 @@ func (c *Client) SendTelemetry(ctx context.Context, key string, batch TelemetryB
 	if key == "" {
 		key = NewTelemetryKey()
 	}
+	const maxEvents = 256
+	if len(batch.Events) > maxEvents {
+		// Partial success must derive identical child keys after a restart.
+		for start := 0; start < len(batch.Events); start += maxEvents {
+			partKey := fmt.Sprintf("part-%x-%d", sha256.Sum256([]byte(key)), start)
+			if err := c.SendTelemetry(ctx, partKey, TelemetryBatch{Events: batch.Events[start:min(start+maxEvents, len(batch.Events))]}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if c.v2 != nil {
 		events := make([]map[string]any, 0, len(batch.Events))
 		for _, event := range batch.Events {
@@ -245,7 +259,25 @@ func NewIdempotencyKey(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(random)
 }
 
+func (c *Client) waitForRetry(ctx context.Context) error {
+	delay := time.Until(time.Unix(0, c.retryAfter.Load()))
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) request(ctx context.Context, method, path string, payload any, headers map[string]string, target any) error {
+	if err := c.waitForRetry(ctx); err != nil {
+		return err
+	}
 	var body io.Reader
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
@@ -287,6 +319,9 @@ func (c *Client) request(ctx context.Context, method, path string, payload any, 
 		c.failure.Add(1)
 		return fmt.Errorf("decode platform response: %w", err)
 	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		c.retryAfter.Store(time.Now().Add(2*time.Second + jitter.N(time.Second)).UnixNano())
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || envelope.Error != nil {
 		c.failure.Add(1)
 		if envelope.Error == nil {
@@ -311,6 +346,9 @@ func (c *Client) requestV2(ctx context.Context, method, path string, payload, ta
 		return err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := c.waitForRetry(ctx); err != nil {
+			return err
+		}
 		session, err := c.ensureV2Session(ctx)
 		if err != nil {
 			c.failure.Add(1)
@@ -336,6 +374,11 @@ func (c *Client) requestV2(ctx context.Context, method, path string, payload, ta
 		if readErr != nil {
 			c.failure.Add(1)
 			return readErr
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			c.retryAfter.Store(time.Now().Add(2*time.Second + jitter.N(time.Second)).UnixNano())
+			c.failure.Add(1)
+			return &APIError{Status: resp.StatusCode, Message: "control service temporarily unavailable"}
 		}
 		if resp.StatusCode == http.StatusPreconditionFailed && attempt == 0 {
 			c.invalidateV2Session(session)

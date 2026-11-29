@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sync/atomic"
@@ -53,7 +54,7 @@ func NewStream(url, token string, backoffInitial, backoffMax time.Duration, onEv
 		backoffInitial = time.Second
 	}
 	if backoffMax < backoffInitial {
-		backoffMax = 60 * time.Second
+		backoffMax = max(60*time.Second, backoffInitial)
 	}
 	return &Stream{
 		url: url, token: token, backoffInitial: backoffInitial, backoffMax: backoffMax,
@@ -76,17 +77,16 @@ func (s *Stream) Run(ctx context.Context) {
 		if !connectedAt.IsZero() && time.Since(connectedAt) > 30*time.Second {
 			backoff = s.backoffInitial
 		}
-		timer := time.NewTimer(backoff)
+		// Stay within the configured interval bounds while spreading reconnections.
+		extra := min(backoff/2, s.backoffMax-backoff)
+		timer := time.NewTimer(backoff + rand.N(extra+1))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > s.backoffMax {
-			backoff = s.backoffMax
-		}
+		backoff += min(backoff, s.backoffMax-backoff)
 	}
 }
 

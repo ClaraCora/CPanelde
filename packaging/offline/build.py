@@ -21,9 +21,16 @@ ARCHIVE = 'corade-offline-linux.tar.gz'
 
 
 def digest(path):
+    digest = hashlib.sha256()
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
+
+def write_text(path, content, encoding):
+    with path.open("w", encoding=encoding, newline="\n") as stream:
+        stream.write(content)
 
 def openssl(executable, *args):
     return subprocess.run([executable, *map(str, args)], check=True, capture_output=True).stdout
@@ -83,10 +90,10 @@ def build(release, output, key, public, expected_source, epoch=0, executable='op
                 content = content.replace(marker, value)
             if re.search(r'@[A-Z_]+@', content):
                 raise ValueError('Unresolved package template')
-            (root/target).write_text(content, encoding='utf-8', newline='\n')
+            write_text(root/target, content, 'utf-8')
         files = sorted(p for p in root.rglob('*') if p.is_file())
         sums = root/'SHA256SUMS'
-        sums.write_text(''.join(digest(p)+'  '+p.relative_to(root).as_posix()+'\n' for p in files), encoding='ascii', newline='\n')
+        write_text(sums, ''.join(digest(p)+'  '+p.relative_to(root).as_posix()+'\n' for p in files), 'ascii')
         sign(executable, key, public, sums)
         archive = output/ARCHIVE
         # Fixed ordering, timestamps, ownership and gzip header; no local paths or credentials.
@@ -106,7 +113,7 @@ def build(release, output, key, public, expected_source, epoch=0, executable='op
                     else:
                         tar.addfile(info)
         checksum = output/(ARCHIVE+'.sha256')
-        checksum.write_text(digest(archive)+'  '+ARCHIVE+'\n', encoding='ascii', newline='\n')
+        write_text(checksum, digest(archive)+'  '+ARCHIVE+'\n', 'ascii')
         sign(executable, key, public, checksum)
     return {'archive': ARCHIVE, 'sha256': digest(archive), 'version': version, 'source_commit': source, 'bytes': archive.stat().st_size}
 

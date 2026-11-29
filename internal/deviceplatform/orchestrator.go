@@ -74,6 +74,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if o.initErr != nil {
 		return fmt.Errorf("initialize encrypted device platform client: %w", o.initErr)
 	}
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	o.runCtx = ctx
 	handshake, err := o.client.Handshake(ctx)
 	if err != nil {
@@ -117,15 +119,29 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("device platform initial node discovery: %w", err)
 	}
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(o.heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				o.reportPendingUpgrade(ctx)
+				o.sendHeartbeat(ctx)
+			}
+		}
+	}()
+	defer func() { cancelRun(); <-heartbeatDone }()
 	for _, node := range nodes.Nodes {
 		o.startNode(ctx, node)
 	}
 	nlog.Core().Info("device platform connected", "machine_id", handshake.Machine.ID, "machine_name", handshake.Machine.Name, "nodes", len(nodes.Nodes))
 
 	discoveryTicker := time.NewTicker(time.Duration(o.pullInterval) * time.Second)
-	heartbeatTicker := time.NewTicker(o.heartbeatInterval)
 	defer discoveryTicker.Stop()
-	defer heartbeatTicker.Stop()
 	defer o.stopAll()
 
 	for {
@@ -135,9 +151,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		case <-discoveryTicker.C:
 			o.rediscover(ctx)
 			o.pullChanges(ctx)
-		case <-heartbeatTicker.C:
-			o.reportPendingUpgrade(ctx)
-			o.sendHeartbeat(ctx)
 		}
 	}
 }
@@ -202,20 +215,26 @@ func (o *Orchestrator) startNode(ctx context.Context, node platformclient.Node) 
 	}()
 }
 
-func (o *Orchestrator) stopNode(nodeID int) {
+func (o *Orchestrator) stopNode(nodeID int, handle *nodeHandle) bool {
+	if handle == nil {
+		return true
+	}
 	o.mu.Lock()
-	handle, ok := o.nodes[nodeID]
-	if ok {
+	if current, ok := o.nodes[nodeID]; ok && current == handle {
 		delete(o.nodes, nodeID)
 		delete(o.statuses, nodeID)
 	}
 	o.mu.Unlock()
-	if !ok {
-		return
-	}
 	handle.cancel()
-	<-handle.done
-	nlog.Core().Info("device platform stopped node", "node_id", nodeID)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-handle.done:
+		return true
+	case <-timer.C:
+		nlog.Core().Warn("node is still stopping", "node_id", nodeID)
+		return false
+	}
 }
 
 func (o *Orchestrator) stopAll() {
@@ -249,9 +268,13 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	}
 	o.mu.Lock()
 	remove, start := diffNodes(o.nodes, wanted)
+	stopping := make(map[int]*nodeHandle, len(remove))
+	for _, id := range remove {
+		stopping[id] = o.nodes[id]
+	}
 	o.mu.Unlock()
 	for _, nodeID := range remove {
-		o.stopNode(nodeID)
+		o.stopNode(nodeID, stopping[nodeID])
 	}
 	for _, node := range start {
 		o.startNode(ctx, node)
@@ -370,8 +393,9 @@ func (o *Orchestrator) reconcileNodeSpec(nodeID int) {
 	}
 	o.mu.Unlock()
 	nlog.Core().Info("device platform node kernel changed, restarting node", "node_id", nodeID, "old", handle.kernelType, "new", desiredKernel)
-	o.stopNode(nodeID)
-	o.startNode(ctx, handle.node)
+	if o.stopNode(nodeID, handle) {
+		o.startNode(ctx, handle.node)
+	} // Discovery retries once a slow old instance has exited.
 }
 
 func (o *Orchestrator) onStreamStatus(connected bool) {
@@ -408,9 +432,13 @@ func (o *Orchestrator) broadcast(change controlplane.StatusChange) {
 
 func (o *Orchestrator) sendHeartbeat(ctx context.Context) {
 	metrics := monitor.Collect()
+	capabilities := map[string]any{"machine_mode": true, "dynamic_nodes": true, "protocol_version": o.client.ProtocolVersion()}
+	if state, err := loadUpgradeState(o.upgradeStatePath); err == nil {
+		capabilities["pending_upgrade_task"] = state.TaskID
+	}
 	response, err := o.client.SendHeartbeat(ctx, platformclient.Heartbeat{
 		Version: o.version, Kernel: o.cfg.Kernel.Type,
-		Capabilities: map[string]any{"machine_mode": true, "dynamic_nodes": true, "protocol_version": o.client.ProtocolVersion()},
+		Capabilities: capabilities,
 		Metrics: map[string]any{
 			"cpu":  metrics.CPU,
 			"mem":  map[string]uint64{"total": metrics.MemTotal, "used": metrics.MemUsed},
@@ -451,6 +479,10 @@ func (o *Orchestrator) handleCommands(ctx context.Context, commands []platformcl
 				continue
 			}
 			if err := o.scheduleUpgrade(ctx, command.ID, command.TargetVersion, o.upgradeStatePath); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					nlog.Core().Warn("upgrade scheduling outcome pending", "task_id", command.ID)
+					continue
+				}
 				nlog.Core().Error("schedule Agent upgrade", "task_id", command.ID, "error", err)
 				o.failUpgrade(ctx, command.ID, err.Error())
 				continue
@@ -476,7 +508,11 @@ func (o *Orchestrator) sendUpgradeResult(ctx context.Context, taskID, status, ve
 }
 
 func (o *Orchestrator) failUpgrade(ctx context.Context, taskID, message string) {
-	_ = o.persistUpgradeState(taskID, "", "failed", message)
+	if state, err := loadUpgradeState(o.upgradeStatePath); err == nil && state.TaskID == taskID {
+		if err := o.persistUpgradeState(taskID, state.TargetVersion, "failed", message); err != nil {
+			nlog.Core().Warn("persist upgrade failure", "task_id", taskID, "error", err)
+		}
+	}
 	if err := o.sendUpgradeResult(ctx, taskID, "failed", o.version, message); err != nil {
 		nlog.Core().Warn("report Agent upgrade failure", "task_id", taskID, "error", err)
 		return
@@ -543,6 +579,19 @@ func (o *Orchestrator) reportPendingUpgrade(ctx context.Context) {
 	}
 	if state.Status == "acknowledged" {
 		if !state.UpdatedAt.IsZero() && time.Since(state.UpdatedAt) >= upgradePendingResultTimeout {
+			running, err := upgradeProcessRunning("/proc", upgradeResultPath(o.upgradeStatePath), state.TaskID)
+			if err != nil {
+				nlog.Core().Warn("cannot inspect installer", "task_id", state.TaskID, "error", err)
+				return
+			}
+			if running {
+				_ = o.sendUpgradeResult(ctx, state.TaskID, "acknowledged", "", "")
+				return
+			}
+			// The installer publishes its result before exiting.
+			if finished, err := loadUpgradeResult(upgradeResultPath(o.upgradeStatePath)); err == nil && finished.TaskID == state.TaskID {
+				return
+			}
 			message := fmt.Sprintf("upgrade did not produce a terminal result within %s; inspect %s", upgradePendingResultTimeout, upgradeLogPath)
 			if err := o.sendUpgradeResult(ctx, state.TaskID, "failed", o.version, message); err != nil {
 				nlog.Core().Warn("report timed out Agent upgrade", "task_id", state.TaskID, "error", err)

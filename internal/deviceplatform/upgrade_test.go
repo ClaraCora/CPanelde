@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -188,5 +189,25 @@ func TestUpgradePendingResultTimeoutIsBelowPanelTimeout(t *testing.T) {
 func TestSanitizeUnitSuffix(t *testing.T) {
 	if got := sanitizeUnitSuffix("task/../42 !"); got != "task42" {
 		t.Fatalf("sanitizeUnitSuffix() = %q, want task42", got)
+	}
+}
+
+func TestUpgradeProcessLivenessRequiresMatchingTask(t *testing.T) {
+	dir := t.TempDir()
+	result := filepath.Join(dir, "result")
+	if err := os.WriteFile(result+".upg_1.pid", []byte("12\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "12"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []string{"upg_1", "upg_2"} {
+		if err := os.WriteFile(filepath.Join(dir, "12", "cmdline"), []byte("/bin/sh\x00-c\x00script\x00corade-upgrade:"+task+"\x00"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		live, err := upgradeProcessRunning(dir, result, "upg_1")
+		if err != nil || live != (task == "upg_1") {
+			t.Fatalf("task %s: live=%v err=%v", task, live, err)
+		}
 	}
 }

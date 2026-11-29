@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestClientUsesCACCRoutesAndBearerAuthentication(t *testing.T) {
@@ -253,5 +254,62 @@ func TestTelemetryKeysShareOneStreamAcrossConcurrentBatches(t *testing.T) {
 			t.Fatalf("invalid or repeated sequence in %q", key)
 		}
 		seen[sequence] = true
+	}
+}
+
+func TestTemporaryOutageRetainsV2Session(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = w.Write([]byte{2, '{', '}'})
+	}))
+	defer server.Close()
+	c := New(server.URL, "")
+	c.session = passthroughV2Session{}
+	if err := c.requestV2(t.Context(), "POST", "/heartbeat", nil, nil); err == nil {
+		t.Fatal("unavailable request succeeded")
+	}
+	if c.session == nil || c.retryAfter.Load() <= time.Now().UnixNano() {
+		t.Fatal("lost session or missing retry delay")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.requestV2(ctx, "POST", "/heartbeat", nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel cooldown: %v", err)
+	}
+	c.retryAfter.Store(0)
+	if err := c.requestV2(t.Context(), "POST", "/heartbeat", nil, nil); err != nil || requests != 2 {
+		t.Fatalf("recovery: %v, requests %d", err, requests)
+	}
+}
+func TestTelemetrySplitKeepsReceiptKeysAfterPartialSuccess(t *testing.T) {
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch TelemetryBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Events) > 256 {
+			t.Error("invalid chunk")
+		}
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		if len(keys) == 2 {
+			w.WriteHeader(503)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer server.Close()
+	c := New(server.URL, "token")
+	batch := TelemetryBatch{Events: make([]TelemetryEvent, 257)}
+	if err := c.SendTelemetry(t.Context(), "original", batch); err == nil {
+		t.Fatal("partial success was accepted")
+	}
+	if err := c.SendTelemetry(t.Context(), "original", batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 4 || keys[0] == keys[1] || keys[0] != keys[2] || keys[1] != keys[3] {
+		t.Fatalf("unstable chunk keys: %v", keys)
 	}
 }

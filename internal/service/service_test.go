@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -437,5 +440,78 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 	}
 	if got := err.Error(); got != "reality tls requires tls_settings.server_name or tls_settings.dest" {
 		t.Fatalf("unexpected error: %v", got)
+	}
+}
+
+func TestTrafficJournalReplaysConfirmedAndBufferedBytesExactlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *Service {
+		cp := &reportTestControlPlane{}
+		s := newService(&config.Config{}, cp)
+		s.reportFile = filepath.Join(dir, "traffic.json")
+		s.kernel = &fakeKernel{running: true}
+		return s
+	}
+	old := open()
+	old.tracker.Process(map[int][2]int64{9: {10, 12}}, nil, 1)
+	first := old.beginReport()
+	// The Hub committed this POST but its acknowledgement was lost.
+	receipts := map[string]bool{first.BatchID: true}
+	up, down := int64(10), int64(12)
+	for _, v := range [][2]int64{{15, 16}, {17, 20}} {
+		old.tracker.Process(map[int][2]int64{9: v}, nil, 1)
+		if retry := old.beginReport(); retry.BatchID != first.BatchID || !reflect.DeepEqual(retry.Traffic, first.Traffic) {
+			t.Fatal("in-flight batch changed")
+		}
+	}
+	fi, err := os.Stat(old.reportFile)
+	if err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatal("journal missing or exposed")
+	}
+	for i := 0; i < 2; i++ {
+		s := open() // restart both before and after the first ACK
+		batch := s.beginReport()
+		if batch == nil {
+			t.Fatal("missing restored batch")
+		}
+		if !receipts[batch.BatchID] {
+			receipts[batch.BatchID] = true
+			up += batch.Traffic[9][0]
+			down += batch.Traffic[9][1]
+		}
+		if !s.completeReport(batch.BatchID) {
+			t.Fatal("acknowledgement was not persisted")
+		}
+	}
+	if up != 17 || down != 20 || len(receipts) != 2 {
+		t.Fatalf("replayed traffic %d/%d in %d receipts", up, down, len(receipts))
+	}
+	if _, err = os.Stat(old.reportFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("confirmed batch remains")
+	}
+}
+
+func TestTrafficJournalWriteFailurePreservesCounters(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := newService(&config.Config{}, &reportTestControlPlane{})
+	s.kernel = &fakeKernel{running: true}
+	s.reportFile = filepath.Join(dir, "traffic")
+	if err := s.loadReportJournal(); err != nil {
+		t.Fatal(err)
+	}
+	s.reportFile = filepath.Join(blocker, "traffic")
+	s.tracker.Process(map[int][2]int64{7: {11, 19}}, nil, 1)
+	if s.beginReport() != nil || !s.tracker.HasTraffic() {
+		t.Fatal("failed checkpoint consumed counters")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if b := s.beginReport(); b == nil || b.Traffic[7] != [2]int64{11, 19} {
+		t.Fatal("disk recovery lost traffic")
 	}
 }

@@ -86,8 +86,12 @@ type Service struct {
 	// response was not confirmed. It must be retried as the same batch before
 	// newer traffic is flushed, otherwise a lost response can double-count the
 	// old data or cause it to share the old idempotency key with new data.
-	reportMu      sync.Mutex
-	pendingReport *controlplane.ReportPayload
+	reportMu       sync.Mutex
+	pendingReport  *controlplane.ReportPayload
+	bufferedReport *controlplane.ReportPayload // accumulated behind the immutable in-flight batch
+	reportFile     string
+	reportLoaded   bool
+	reportSend     sync.Mutex
 }
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
@@ -158,7 +162,12 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 
+	var reportFile string
+	if _, ok := cp.(*controlplane.DevicePlatformControlPlane); ok {
+		reportFile = trafficJournalPath(cfg)
+	}
 	return &Service{
+		reportFile:   reportFile,
 		cfg:          cfg,
 		source:       cp,
 		sink:         cp,
@@ -1005,21 +1014,27 @@ func (s *Service) pushReportAsync() {
 		return
 	}
 	if !s.pushActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("push already in progress, skipping")
+		if s.reportFile != "" && s.tracker.HasTraffic() {
+			s.beginReport()
+		}
 		return
 	}
 	if s.pushBackoff.shouldSkip() {
-		nlog.Core().Debug("skipping report due to backoff")
+		if s.reportFile != "" && s.tracker.HasTraffic() {
+			s.beginReport()
+		}
 		s.pushActive.Store(false)
 		return
 	}
-
 	payload := s.beginReport()
 	if payload == nil {
+		s.pushActive.Store(false)
 		return
 	}
+	s.reportSend.Lock()
 
 	go func() {
+		defer s.reportSend.Unlock()
 		defer s.pushActive.Store(false)
 		if err := s.sink.Report(*payload); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
@@ -1039,15 +1054,22 @@ func (s *Service) pushReportSync() {
 	}
 	// Sample the final fraction of a tracking interval before the kernel stops.
 	s.trackAndEnforce(context.Background())
+	s.reportSend.Lock()
+	defer s.reportSend.Unlock()
 	for {
 		payload := s.beginReport()
+		if payload == nil {
+			return
+		}
 		if err := s.sink.Report(*payload); err != nil {
 			nlog.Core().Warn("failed to push final report", "error", err)
 			return
 		}
-		s.completeReport(payload.BatchID)
+		if !s.completeReport(payload.BatchID) {
+			return
+		}
 		// A previously unconfirmed batch must finish before flushing newer bytes.
-		if !s.tracker.HasTraffic() {
+		if s.pendingReport == nil && !s.tracker.HasTraffic() {
 			return
 		}
 	}
@@ -1056,7 +1078,11 @@ func (s *Service) pushReportSync() {
 func (s *Service) beginReport() *controlplane.ReportPayload {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
-	if s.pendingReport != nil {
+	if err := s.loadReportJournal(); err != nil {
+		nlog.Core().Error("read pending traffic", "error", err)
+		return nil
+	}
+	if s.pendingReport != nil && (s.reportFile == "" || !s.tracker.HasTraffic()) {
 		copy := cloneReportPayload(*s.pendingReport)
 		return &copy
 	}
@@ -1077,17 +1103,49 @@ func (s *Service) beginReport() *controlplane.ReportPayload {
 		Disk:            [2]uint64{status.DiskTotal, status.DiskUsed},
 		Metrics:         metrics,
 	}
+	if s.pendingReport != nil {
+		next := payload
+		next.Traffic = cloneTraffic(payload.Traffic)
+		if old := s.bufferedReport; old != nil {
+			for uid, delta := range old.Traffic {
+				current := next.Traffic[uid]
+				next.Traffic[uid] = [2]int64{current[0] + delta[0], current[1] + delta[1]}
+			}
+		}
+		if err := s.saveReportJournal(s.pendingReport, &next); err != nil {
+			s.tracker.RestoreTraffic(payload.Traffic)
+			nlog.Core().Error("checkpoint buffered traffic", "error", err)
+		} else {
+			s.bufferedReport = &next
+		}
+		copy := cloneReportPayload(*s.pendingReport)
+		return &copy
+	}
+	if len(payload.Traffic) > 0 {
+		if err := s.saveReportJournal(&payload, nil); err != nil {
+			s.tracker.RestoreTraffic(payload.Traffic)
+			nlog.Core().Error("checkpoint pending traffic", "error", err)
+			return nil
+		}
+	}
 	s.pendingReport = &payload
 	copy := cloneReportPayload(payload)
 	return &copy
 }
 
-func (s *Service) completeReport(batchID string) {
+func (s *Service) completeReport(batchID string) bool {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
 	if s.pendingReport != nil && s.pendingReport.BatchID == batchID {
-		s.pendingReport = nil
+		if s.bufferedReport != nil || len(s.pendingReport.Traffic) > 0 {
+			if err := s.saveReportJournal(s.bufferedReport, nil); err != nil {
+				nlog.Core().Error("acknowledge pending traffic", "error", err)
+				return false
+			}
+		}
+		s.pendingReport, s.bufferedReport = s.bufferedReport, nil
 	}
+	return true
 }
 
 func cloneReportPayload(payload controlplane.ReportPayload) controlplane.ReportPayload {
