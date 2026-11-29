@@ -9,7 +9,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -232,5 +234,30 @@ func TestACMEFingerprintEnvOrderStable(t *testing.T) {
 	}
 	if acmeFingerprint(a) != acmeFingerprint(b) {
 		t.Fatal("fingerprint not order-independent")
+	}
+}
+
+func TestPersistPEMPreservesExistingDirectoryAndPrivateKeyMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(config.CertConfig{CertDir: dir})
+	cert, key := generateSelfSignedPair(t, "localhost")
+	m.persistPEM(cert, key)
+	for path, want := range map[string]os.FileMode{dir: 0o750, filepath.Join(dir, "key.pem"): 0o600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != want {
+			t.Errorf("mode(%s)=%o want %o", path, info.Mode().Perm(), want)
+		}
+	}
+	if !m.loadPersistedPEM() {
+		t.Fatal("could not reload persisted pair")
 	}
 }

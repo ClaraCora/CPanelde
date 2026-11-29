@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -111,6 +112,7 @@ type WSClient struct {
 
 	// writeCh allows sending messages from outside the connect loop.
 	// It is set in connect() and cleared on disconnect.
+	writeMu sync.RWMutex
 	writeCh chan wsMessage
 }
 
@@ -229,9 +231,18 @@ func (w *WSClient) connect(ctx context.Context) (resultErr error) {
 	conn.SetReadLimit(10 << 20) // 10MB max message size
 
 	// Read first message — expect auth.success or error
+	if err := conn.SetReadDeadline(time.Now().Add(w.cfg.HandshakeTimeout)); err != nil {
+		return err
+	}
 	var firstMsg wsMessage
-	if err := conn.ReadJSON(&firstMsg); err != nil {
+	stopHandshake := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err = conn.ReadJSON(&firstMsg)
+	stopHandshake()
+	if err != nil {
 		return fmt.Errorf("read auth response: %w", err)
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return err
 	}
 	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
 
@@ -245,26 +256,28 @@ func (w *WSClient) connect(ctx context.Context) (resultErr error) {
 		return fmt.Errorf("auth failed: %s", errData.Message)
 	}
 
+	// writeCh decouples data collection from network I/O.
+	writeCh := make(chan wsMessage, 16)
+	w.writeMu.Lock()
+	w.writeCh = writeCh
+	w.writeMu.Unlock()
+	defer func() {
+		w.writeMu.Lock()
+		w.writeCh = nil
+		w.writeMu.Unlock()
+	}()
+
+	w.connected.Store(true)
+	w.notifyStatus(true)
 	if firstMsg.Event != "auth.success" {
-		// It might be a data event already (server pushed sync before auth.success)
-		// Process it and continue
-		w.connected.Store(true)
-		w.notifyStatus(true)
+		// Some panels push a sync event before auth.success.
 		w.handleMessage(firstMsg)
-	} else {
-		w.connected.Store(true)
-		w.notifyStatus(true)
 	}
 
 	// Ping interval: send pong responses to server pings.
 	// We also use this timer to trigger periodic status pushes.
 	reportTicker := time.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
-
-	// writeCh decouples data collection from network I/O.
-	writeCh := make(chan wsMessage, 16)
-	w.writeCh = writeCh
-	defer func() { w.writeCh = nil }()
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
@@ -291,13 +304,17 @@ func (w *WSClient) connect(ctx context.Context) (resultErr error) {
 		}
 	}()
 
+	defer func() {
+		_ = conn.Close()
+		<-done
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			<-done
 			return nil
 
 		case err := <-errCh:
@@ -476,11 +493,7 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 		Timestamp: time.Now().Unix(),
 	}
 
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping device report")
-	}
+	w.enqueue(msg)
 }
 
 // SendNodeStatus sends a node.status event with the given node_id (machine mode).
@@ -488,20 +501,20 @@ func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
 	if !w.connected.Load() || stats == nil {
 		return
 	}
-	if nodeID > 0 {
-		stats["node_id"] = nodeID
+	statsCopy := make(map[string]interface{}, len(stats)+1)
+	for key, value := range stats {
+		statsCopy[key] = value
 	}
-	data, _ := json.Marshal(stats)
+	if nodeID > 0 {
+		statsCopy["node_id"] = nodeID
+	}
+	data, _ := json.Marshal(statsCopy)
 	msg := wsMessage{
 		Event:     "node.status",
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 	}
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping node status")
-	}
+	w.enqueue(msg)
 }
 
 // SendRaw sends a raw message to the panel via WebSocket.
@@ -516,9 +529,18 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 		Timestamp: time.Now().Unix(),
 	}
 
+	w.enqueue(msg)
+}
+
+func (w *WSClient) enqueue(msg wsMessage) {
+	w.writeMu.RLock()
+	defer w.writeMu.RUnlock()
+	if w.writeCh == nil {
+		return
+	}
 	select {
 	case w.writeCh <- msg:
 	default:
-		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
+		nlog.Core().Warn("ws write channel full, skipping message", "event", msg.Event)
 	}
 }

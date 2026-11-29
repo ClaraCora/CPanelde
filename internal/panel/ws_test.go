@@ -231,6 +231,26 @@ func TestWSClient_FallbackWhenNoServer(t *testing.T) {
 	}
 }
 
+func TestWSClient_SendNodeStatusDoesNotMutateCallerMap(t *testing.T) {
+	ws := &WSClient{}
+	ws.connected.Store(true)
+	ws.writeCh = make(chan wsMessage, 1)
+	stats := map[string]interface{}{"cpu": 12.5}
+
+	ws.SendNodeStatus(42, stats)
+	if _, ok := stats["node_id"]; ok {
+		t.Fatal("SendNodeStatus mutated caller-owned stats")
+	}
+	msg := <-ws.writeCh
+	var payload map[string]interface{}
+	if err := json.Unmarshal(msg.Data, &payload); err != nil {
+		t.Fatalf("decode node status: %v", err)
+	}
+	if payload["node_id"] != float64(42) {
+		t.Fatalf("node_id = %#v, want 42", payload["node_id"])
+	}
+}
+
 func TestWSClient_UserDeltaEvent(t *testing.T) {
 	deltaPayload := syncUserDeltaPayload{
 		Action:    "add",
@@ -287,5 +307,51 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 	}
 	if len(received[0].DeltaUsers) != 1 || received[0].DeltaUsers[0].ID != 42 {
 		t.Errorf("unexpected DeltaUsers: %+v", received[0].DeltaUsers)
+	}
+}
+
+func TestWSClientCanReportFromConnectionCallbackAndStopWithSilentPeer(t *testing.T) {
+	received := make(chan wsMessage, 1)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+			return
+		}
+		var msg wsMessage
+		if conn.ReadJSON(&msg) == nil {
+			received <- msg
+			<-release
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	var ws *WSClient
+	ws = NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "fixture", 1, WSClientConfig{}, nil, func(status WSStatusChange) {
+		if status.Connected {
+			ws.SendNodeStatus(1, map[string]interface{}{"online": 1})
+		}
+	}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); ws.Run(ctx) }()
+	select {
+	case msg := <-received:
+		if msg.Event != "node.status" {
+			t.Fatalf("unexpected message %s", msg.Event)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first report was not delivered")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown waited for the peer's close response")
 	}
 }

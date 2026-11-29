@@ -271,6 +271,35 @@ node:
 	}
 }
 
+func TestLoad_RejectsNegativeRuntimeIntervalsAndHealthPort(t *testing.T) {
+	base := `
+panel:
+  url: "https://example.com"
+  token: "tok"
+  node_id: 1
+`
+	for _, test := range []struct {
+		name  string
+		extra string
+	}{
+		{"track interval", "node:\n  track_interval: -1\n"},
+		{"device report interval", "node:\n  device_report_interval: -1\n"},
+		{"websocket status interval", "ws:\n  status_interval: -1\n"},
+		{"websocket handshake timeout", "ws:\n  handshake_timeout: -1\n"},
+		{"websocket initial backoff", "ws:\n  backoff_initial: -1\n"},
+		{"websocket maximum backoff", "ws:\n  backoff_max: -1\n"},
+		{"websocket discovery interval", "ws:\n  discovery_interval: -1\n"},
+		{"health port", "health_port: 65536\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load(writeTemp(t, base+test.extra))
+			if err == nil {
+				t.Fatalf("Load accepted invalid %s", test.name)
+			}
+		})
+	}
+}
+
 func TestLoad_StandaloneConfig(t *testing.T) {
 	path := writeTemp(t, `
 standalone:

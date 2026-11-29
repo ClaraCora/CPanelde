@@ -85,18 +85,12 @@ func TestV2EnrollmentRecoveryUsesIdentityBeforeOneUseCredential(t *testing.T) {
 						return
 					}
 				}
-				ephemeral, err := ecdh.X25519().GenerateKey(rand.Reader)
+				response, err := signedHandshakeResponse(request, panelPrivate)
 				if err != nil {
 					t.Error(err)
 					w.WriteHeader(500)
 					return
 				}
-				session, nonce := make([]byte, 16), make([]byte, 32)
-				rand.Read(session)
-				rand.Read(nonce)
-				encode := base64.RawURLEncoding.EncodeToString
-				response := agentv2.HandshakeResponse{Version: agentv2.ProtocolVersion, SessionID: encode(session), IdentityPublic: pin, EphemeralPublic: encode(ephemeral.PublicKey().Bytes()), Nonce: encode(nonce), Timestamp: time.Now().Unix(), Enrolled: true}
-				response.Signature = encode(ed25519.Sign(panelPrivate, agentv2.ResponseTranscript(agentv2.RequestTranscript(request), response)))
 				json.NewEncoder(w).Encode(response)
 			}))
 			defer server.Close()
@@ -118,4 +112,21 @@ func TestV2EnrollmentRecoveryUsesIdentityBeforeOneUseCredential(t *testing.T) {
 			}
 		})
 	}
+}
+
+func signedHandshakeResponse(request agentv2.HandshakeRequest, private ed25519.PrivateKey) (agentv2.HandshakeResponse, error) {
+	ephemeral, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return agentv2.HandshakeResponse{}, err
+	}
+	session, nonce := make([]byte, 16), make([]byte, 32)
+	rand.Read(session)
+	rand.Read(nonce)
+	encode := base64.RawURLEncoding.EncodeToString
+	response := agentv2.HandshakeResponse{
+		Version: agentv2.ProtocolVersion, SessionID: encode(session), IdentityPublic: encode(private.Public().(ed25519.PublicKey)),
+		EphemeralPublic: encode(ephemeral.PublicKey().Bytes()), Nonce: encode(nonce), Timestamp: time.Now().Unix(), Enrolled: true,
+	}
+	response.Signature = encode(ed25519.Sign(private, agentv2.ResponseTranscript(agentv2.RequestTranscript(request), response)))
+	return response, nil
 }

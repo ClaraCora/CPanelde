@@ -16,15 +16,16 @@ import (
 )
 
 type Stream struct {
-	url            string
-	token          string
-	machineID      string
-	backoffInitial time.Duration
-	backoffMax     time.Duration
-	onEvent        func(Event)
-	onStatus       func(bool)
-	connected      atomic.Bool
-	v2             *V2Credentials
+	url              string
+	token            string
+	machineID        string
+	backoffInitial   time.Duration
+	backoffMax       time.Duration
+	onEvent          func(Event)
+	onStatus         func(bool)
+	connected        atomic.Bool
+	v2               *V2Credentials
+	handshakeTimeout time.Duration
 }
 
 func (s *Stream) SetMachineID(machineID string) *Stream {
@@ -32,13 +33,17 @@ func (s *Stream) SetMachineID(machineID string) *Stream {
 	return s
 }
 
-func (s *Stream) EnableV2(credentials *V2Credentials) error {
+func (s *Stream) EnableV2(credentials *V2Credentials, handshakeTimeout time.Duration) error {
 	if credentials == nil {
 		return errors.New("V2 stream credentials are unavailable")
 	}
 	if err := validateV2Endpoint(s.url, true); err != nil {
 		return err
 	}
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = 15 * time.Second
+	}
+	s.handshakeTimeout = handshakeTimeout
 	s.v2 = credentials
 	return nil
 }
@@ -156,6 +161,13 @@ func (s *Stream) runOnceV2(ctx context.Context) (time.Time, error) {
 	defer conn.Close()
 	defer s.setConnected(false)
 
+	deadline := time.Now().Add(s.handshakeTimeout)
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return time.Time{}, err
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return time.Time{}, err
+	}
 	encoded, err := agentv2.EncodeHandshake(handshake.Request)
 	if err != nil {
 		return time.Time{}, err
@@ -180,6 +192,12 @@ func (s *Stream) runOnceV2(ctx context.Context) (time.Time, error) {
 	}
 	if !response.Enrolled {
 		return time.Time{}, errors.New("platform did not accept the V2 stream identity")
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return time.Time{}, err
+	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		return time.Time{}, err
 	}
 	if err := s.v2.markEnrolled(); err != nil {
 		return time.Time{}, err

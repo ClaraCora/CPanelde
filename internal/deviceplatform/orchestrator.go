@@ -106,7 +106,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.onEvent, o.onStreamStatus,
 		).SetMachineID(o.cfg.Control.MachineID)
 		if credentials := o.client.V2Credentials(); credentials != nil {
-			if err := o.stream.EnableV2(credentials); err != nil {
+			if err := o.stream.EnableV2(credentials, time.Duration(o.cfg.WS.HandshakeTimeout)*time.Second); err != nil {
 				return fmt.Errorf("initialize encrypted device platform stream: %w", err)
 			}
 		}
