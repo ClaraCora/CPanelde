@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -104,13 +106,7 @@ func TestDatagramProtocolAuthenticationDuringUserHotSwap(t *testing.T) {
 	}()
 	for _, protocol := range []string{"tuic", "hysteria", "aes-128-gcm", "2022-blake3-aes-128-gcm"} {
 		t.Run(protocol, func(t *testing.T) {
-			reservation, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			address := sm.SocksaddrFromNet(reservation.LocalAddr())
-			_ = reservation.Close()
-			node := &model.NodeSpec{Protocol: protocol, Version: 2, ListenIP: "127.0.0.1", ServerPort: int(address.Port), ServerName: "localhost", CustomRoutes: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}}}
+			node := &model.NodeSpec{Protocol: protocol, Version: 2, ListenIP: "127.0.0.1", ServerName: "localhost", CustomRoutes: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}}}
 			if protocol != "tuic" && protocol != "hysteria" {
 				node.Protocol = "shadowsocks"
 				node.Cipher = protocol
@@ -125,8 +121,24 @@ func TestDatagramProtocolAuthenticationDuringUserHotSwap(t *testing.T) {
 			usersA := []model.UserSpec{member, rotating}
 			usersB := []model.UserSpec{other, member}
 			k := New(config.KernelConfig{Type: "singbox", LogLevel: "error"})
-			if err := k.Start(node, usersA, pair); err != nil {
-				t.Fatal(err)
+			var address sm.Socksaddr
+			for attempt := 1; ; attempt++ {
+				reservation, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				address = sm.SocksaddrFromNet(reservation.LocalAddr())
+				reservation.Close()
+				node.ServerPort = int(address.Port)
+				// Shadowsocks binds both TCP and UDP. Another process can own the
+				// TCP port or take the reservation before the real listener opens.
+				err = k.Start(node, usersA, pair)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, syscall.EADDRINUSE) || attempt >= 10 {
+					t.Fatal(err)
+				}
 			}
 			defer k.Stop()
 			newClient := func() reloadTestClient {
