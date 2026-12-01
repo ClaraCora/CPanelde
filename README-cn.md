@@ -28,6 +28,10 @@ sudo sh ./install.sh \
 sudo coradectl upgrade
 ```
 
+在面板点击「升级全部 Agent」时，v2.0.17 起的 Agent 优先访问 GitHub。下载超时会自动切到已配置的 HTTPS 面板，拉取批次指定的 CPP 离线包。面板连接中断后，Agent 会在本次任务的 30 分钟下载窗口内从已收到的字节继续，最多发起 12 次整包或分段请求。Agent 在本机验证发行清单的签名、完整版本号和整包 SHA-256，再解包安装。续传偏移记在 `/var/log/corade/upgrade.log`。
+
+从 v2.0.16 首次升级时，旧 Agent 取得新版签名安装器后即可使用续传。如果连 GitHub 上的安装器也无法取得，旧 Agent 自带的下载器仍会从头取包。
+
 ## 服务管理
 
 systemd 和 Alpine OpenRC 可以统一使用：

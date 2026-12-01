@@ -58,6 +58,13 @@ and archive digest with its installed release key before extracting the bundle.
 When the new service fails its health check, the installer restores the previous
 Agent and CLI. The selected source is recorded in `/var/log/corade/upgrade.log`.
 
+Starting with v2.0.17, a dropped panel download resumes at the last received
+byte within the same task. The Agent allows up to 12 archive requests within
+the 30-minute download window and records resume offsets in the upgrade log.
+During the first upgrade from v2.0.16, this works once the old Agent obtains
+the new signed installer. Its built-in fallback still starts a fresh download
+if GitHub is unreachable during bootstrap.
+
 For the first upgrade from v2.0.15, the old launcher still needs GitHub for
 the small signed installer and its verification files. Once started, the new
 installer can switch to the panel if a binary download stalls.

@@ -25,8 +25,13 @@ func TestSignedUpgradeSourceSelection(t *testing.T) {
 	}
 	write("curl", `#!/bin/sh
 set -eu
+seek=''
 while [ "$#" -gt 1 ]; do
-  case "$1" in -o) out=$2; shift ;; esac
+  case "$1" in
+    -o) out=$2; shift ;;
+    --dump-header) headers=$2; shift ;;
+    --range) seek=$2; shift ;;
+  esac
   shift
 done
 case "$1" in
@@ -39,7 +44,7 @@ echo "$src $asset" >>"$TRACE"
 if [ "$src:$asset" = github:release-manifest.sha256.sig ]; then
   case "$SCENARIO" in
     cert) exit 60 ;;
-    timeout|cold|busy|redirect|both|badarchive|inner|rollback|panelcert) exit 28 ;;
+    timeout|cold|busy|redirect|both|badarchive|inner|rollback|panelcert|resume|repeated|ignored|short-full|bad-range|changed-size|limit) exit 28 ;;
   esac
 fi
 if [ "$src" = panel ]; then
@@ -52,17 +57,58 @@ if [ "$src" = panel ]; then
   esac
 fi
 case "$asset" in
-  corade-offline-linux.tar.gz) cp "$FIXTURES/bundle.tar.gz" "$out" ;;
+  corade-offline-linux.tar.gz)
+    bundle="$FIXTURES/bundle.tar.gz"
+    size=$(wc -c < "$bundle")
+    echo "archive range ${seek:-none}" >>"$TRACE"
+    case "$SCENARIO" in
+      limit) printf 000; exit 7 ;;
+      resume|repeated|ignored|short-full|bad-range|changed-size)
+        if [ -z "$seek" ]; then
+          printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' "$size" >"$headers"
+          head -c 31 "$bundle" >"$out"
+          printf 200; exit 18
+        fi
+        if [ "$SCENARIO" = repeated ]; then
+          start=${seek%-}
+          printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %d-%d/%d\r\n\r\n' "$start" "$((size-1))" "$size" >"$headers"
+          case "$start" in
+            31) tail -c +32 "$bundle" | head -c 17 >"$out"; printf 206; exit 18 ;;
+            48) tail -c +49 "$bundle" >"$out"; printf 206; exit 0 ;;
+            *) exit 3 ;;
+          esac
+        fi
+        [ "$seek" = 31- ] || exit 3
+        if [ "$SCENARIO" = short-full ]; then
+          printf 'HTTP/1.1 200 OK\r\n\r\n' >"$headers"
+          head -c 40 "$bundle" >"$out"; printf 200; exit 0
+        fi
+        if [ "$SCENARIO" != ignored ]; then
+          start=31; total=$size
+          [ "$SCENARIO" != bad-range ] || start=32
+          [ "$SCENARIO" != changed-size ] || total=$((size+1))
+          printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %d-%d/%d\r\n\r\n' "$start" "$((size-1))" "$total" >"$headers"
+          tail -c +32 "$bundle" >"$out"
+          printf 206; exit 0
+        fi ;;
+    esac
+    printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' "$size" >"$headers"
+    cp "$bundle" "$out" ;;
   corade-install.sh) cp "$FIXTURES/primary-install" "$out" ;;
   agent-version.txt) if [ "$SCENARIO" = inner ]; then echo wrong >"$out"; else echo v2.0.16+fixture >"$out"; fi ;;
   *) printf sample >"$out" ;;
 esac
 printf 200
 `)
+	write("sleep", `#!/bin/sh
+if [ "$SCENARIO" = limit ]; then exit 0; fi
+exec /bin/sleep "$@"
+`)
 	write("verifier", `#!/bin/sh
 set -eu
 test "$1" = verify-release && test "$9" = v2.0.16+fixture && test "$5" = "$7"
 echo "verify $5" >>"$TRACE"
+if [ "$5" = corade-offline-linux.tar.gz ]; then cmp "$FIXTURES/bundle.tar.gz" "$7"; fi
 case "$SCENARIO:$5" in
   badsignature:agent-version.txt|wrongversion:agent-version.txt|baddigest:corade-install.sh|badarchive:corade-offline-linux.tar.gz)
     echo "verification rejected $5" >&2; exit 1 ;;
@@ -98,6 +144,13 @@ echo 'apply panel' >>"$TRACE"
 		{"primary", 0, "github", false, false},
 		{"installfail", 42, "github", false, false},
 		{"timeout", 0, "panel", true, false},
+		{"resume", 0, "panel", true, false},
+		{"repeated", 0, "panel", true, false},
+		{"limit", 75, "", true, false},
+		{"ignored", 0, "panel", true, false},
+		{"short-full", 1, "", true, false},
+		{"bad-range", 1, "", true, false},
+		{"changed-size", 1, "", true, false},
 		{"cold", 0, "panel", true, true},
 		{"busy", 75, "", true, false},
 		{"both", 75, "", true, false},
@@ -141,6 +194,21 @@ echo 'apply panel' >>"$TRACE"
 				t.Fatal(err)
 			}
 			trace := string(log)
+			switch tc.scenario {
+			case "resume", "ignored", "short-full", "bad-range", "changed-size":
+				if strings.Count(trace, "archive range ") != 2 || !strings.Contains(trace, "archive range 31-\n") {
+					t.Errorf("expected exactly one resume from byte 31: %s", trace)
+				}
+			case "repeated":
+				if strings.Count(trace, "archive range ") != 3 || !strings.Contains(trace, "archive range 48-\n") ||
+					!strings.Contains(string(out), "Panel package resumed at byte 48") {
+					t.Errorf("expected a second resume at byte 48: %s, log %s", trace, out)
+				}
+			case "limit":
+				if strings.Count(trace, "archive range ") != 12 {
+					t.Errorf("archive retry cap not enforced: %s", trace)
+				}
+			}
 			if strings.Contains(trace, "panel release-manifest.sha256") != tc.mirror ||
 				strings.Contains(string(out), "Switched to the panel") != tc.mirror {
 				t.Errorf("wrong source selection, trace=%s log=%s", trace, out)

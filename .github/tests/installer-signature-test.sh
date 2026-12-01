@@ -9,8 +9,8 @@ TMP_DIR="${test_root}/staging"
 fixture_dir="${test_root}/release"
 mkdir -p "$TMP_DIR" "$fixture_dir"
 awk '
-  /^(component_release_tag|ensure_release_public_key|download_release_file|verify_download|load_signed_manifest|try_download|download_verified|batch_panel_url|stage_primary_release|stage_artifacts)\(\) \{/ { copying = 1 }
-  /^apply_panel_upgrade\(\) \($/ { copying = 1 }
+  /^(component_release_tag|ensure_release_public_key|download_release_file|panel_response_size|verify_download|load_signed_manifest|try_download|download_verified|batch_panel_url|stage_primary_release|stage_artifacts)\(\) \{/ { copying = 1 }
+  /^(apply_panel_upgrade|download_panel_archive)\(\) \($/ { copying = 1 }
   copying { print }
   /^[})]$/ { copying = 0 }
 ' "$installer" >"${test_root}/functions.sh"
@@ -28,8 +28,14 @@ if command -v apply_panel_upgrade >/dev/null 2>&1; then
   (
     date() { printf '1000\n'; }
     curl() {
-      while [ "$1" != --max-time ]; do shift; done
-      printf '%s\n' "$2" >"$test_root/timeout"
+      while [ "$#" -gt 1 ]; do
+        case "$1" in
+          --max-time) printf '%s\n' "$2" >"$test_root/timeout"; shift ;;
+          --dump-header) printf 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n' >"$2"; shift ;;
+          --output|-o) printf x >"$2"; shift ;;
+        esac
+        shift
+      done
       printf '200'
     }
     panel_cache_download=1 CORADE_DOWNLOAD_DEADLINE=1400

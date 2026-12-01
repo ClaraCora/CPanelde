@@ -164,7 +164,127 @@ MCowBQYDK2VwAyEAfdTCCGP0bVOLETELjtMHSKW6o7KLwO2A1tzt9xvW2GE=
 CORADE_RELEASE_PUBLIC_KEY
 }
 
+# BEGIN panel archive downloader
+# Return the total representation size (-1 for chunked 200) after checking the
+# final response block, including the byte range, before appending any bytes.
+panel_response_size() {
+  LC_ALL=C awk -v code="$2" -v offset="$3" -v received="$4" -v completed="$5" -v limit="$6" '
+    { sub(/\r$/, "") }
+    /^HTTP\/[0-9.]+[ \t]+[0-9][0-9][0-9]([ \t]|$)/ {
+      status=$2; in_headers=1; invalid=0; length_set=0; range_set=0; size=-1; next
+    }
+    /^$/ { in_headers=0; next }
+    in_headers {
+      if (!match($0, /:/)) next
+      name=tolower(substr($0, 1, RSTART-1)); value=substr($0,RSTART+1)
+      sub(/^[ \t]+/,"",value); sub(/[ \t]+$/,"",value)
+      if (name=="content-length") {
+        if (length_set++ || value !~ /^[0-9]+$/ || value+0 > limit) invalid=1
+        size=value+0
+      } else if (name=="content-range") {
+        if (range_set++ || tolower(value) !~ /^bytes [0-9]+-[0-9]+\/[0-9]+$/) invalid=1
+        split(substr(value,7), r, /[-\/]/)
+      } else if (name=="content-encoding" && tolower(value)!="identity") invalid=1
+    }
+    END {
+      if (invalid || status != code || received+0 > limit) exit 1
+      if (code == 206) {
+        first=r[1]+0; last=r[2]+0; total=r[3]+0
+        if (!range_set || !offset || first!=offset || last<first || total<=last || total>limit) exit 1
+        expected=last-first+1
+        if (length_set && size!=expected) exit 1
+      } else {
+        if (range_set) exit 1
+        expected=size; total=size
+      }
+      if (expected>=0 && (received+0>expected || (completed==0 && received+0!=expected))) exit 1
+      printf "%.0f\n", total
+    }
+  ' "$1"
+}
+
+download_panel_archive() (
+  url=$1 destination=$2 deadline=$3
+  limit=536870912
+  headers="$destination.headers" chunk="$destination.chunk" prefix="$destination.part"
+  trap 'rm -f -- "$headers" "$chunk" "$prefix"' EXIT
+  trap 'exit 130' HUP INT TERM
+  : >"$prefix" || return 1
+  offset=0 known_total=-1 attempt=0 delay=1
+  while [ "$attempt" -lt 12 ]; do
+    attempt=$((attempt + 1))
+    remaining=$((deadline - $(date +%s)))
+    [ "$remaining" -gt 0 ] || return 75
+    # A stalled connection must yield while the task still has time to resume.
+    # A healthy slow connection may use all remaining time.
+    set -- -q --globoff --proto '=https' --fail --silent --show-error \
+      --connect-timeout 10 --max-time "$remaining" --speed-limit 1 --speed-time 25 \
+      --max-filesize "$limit" --header 'Accept-Encoding: identity' --dump-header "$headers" \
+      --write-out '%{http_code}' -o "$chunk"
+    [ "$offset" -eq 0 ] || set -- "$@" --range "$offset-"
+    : >"$chunk" && : >"$headers" || return 1
+    status=0
+    http=$(curl "$@" "$url") || status=$?
+    case "$status" in
+      0) case "$http" in 200|206) ;; *) return 1 ;; esac ;;
+      5|6|7|16|18|28|35|52|55|56|92) ;;
+      22) case "$http" in 408|429|5??) ;; *) return 1 ;; esac ;;
+      *) return 1 ;;
+    esac
+    case "$http" in
+      200|206)
+        received=$(wc -c <"$chunk") || return 1
+        total=$(panel_response_size "$headers" "$http" "$offset" "$received" "$status" "$limit") || {
+          echo "invalid panel archive response length or range" >&2; return 1
+        }
+        if [ "$total" -ge 0 ]; then
+          [ "$known_total" -lt 0 ] || [ "$known_total" -eq "$total" ] || {
+            echo "panel archive size changed during transfer" >&2; return 1
+          }
+          known_total=$total
+        fi
+        if [ "$http" = 200 ] && [ "$known_total" -ge 0 ] &&
+           { [ "$received" -gt "$known_total" ] || { [ "$status" = 0 ] && [ "$received" -ne "$known_total" ]; }; }; then
+          echo "invalid full response size from panel" >&2; return 1
+        fi
+        if [ "$http" = 206 ]; then
+          if [ "$received" -gt 0 ]; then
+            cat "$chunk" >>"$prefix" || return 1
+            printf 'Panel package resumed at byte %d\n' "$offset" >&2
+          fi
+          offset=$((offset + received))
+        elif [ "$status" -eq 0 ] || [ "$received" -gt "$offset" ]; then
+          # A proxy may ignore Range. Its 200 starts at zero, even on retry.
+          mv -f -- "$chunk" "$prefix" || return 1
+          offset=$((received + 0))
+        fi
+        if [ "$offset" -gt 0 ] && { [ "$offset" -eq "$known_total" ] ||
+             { [ "$known_total" -lt 0 ] && [ "$status" -eq 0 ]; }; }; then
+          mv -f -- "$prefix" "$destination" || return 1
+          return 0
+        fi
+        ;;
+    esac
+    if [ "$status" != 0 ]; then
+      printf 'Panel package transfer interrupted (curl %s, HTTP %s, saved %d bytes)\n' "$status" "$http" "$offset" >&2
+    fi
+    [ "$attempt" -lt 12 ] || break
+    [ "$http" != 503 ] || delay=3
+    [ $((deadline - $(date +%s))) -gt "$delay" ] || return 75
+    sleep "$delay"
+    delay=$((delay * 2))
+    [ "$delay" -le 8 ] || delay=8
+  done
+  echo "panel package retry limit reached" >&2
+  return 75
+)
+# END panel archive downloader
+
 download_release_file() {
+  if [ "${panel_cache_download:-0}" = 1 ] && [ "${1##*/}" = corade-offline-linux.tar.gz ]; then
+    download_panel_archive "$1" "$2" "$CORADE_DOWNLOAD_DEADLINE"
+    return $?
+  fi
   attempts_left=3
   redirects=8
   [ "${panel_cache_download:-0}" != 1 ] || redirects=0
@@ -174,9 +294,7 @@ download_release_file() {
       case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) return 1 ;; esac
       remaining=$((CORADE_DOWNLOAD_DEADLINE - $(date +%s)))
       [ "$remaining" -gt 0 ] || return 75
-      if [ "${panel_cache_download:-0}" = 1 ] && [ "${1##*/}" = corade-offline-linux.tar.gz ]; then
-        download_timeout=$remaining
-      elif [ "$remaining" -lt "$download_timeout" ]; then
+      if [ "$remaining" -lt "$download_timeout" ]; then
         download_timeout=$remaining
       fi
     fi
@@ -322,6 +440,7 @@ stage_artifacts() {
       # Reserve time for a complete panel transfer if GitHub stalls mid-file.
       now=$(date +%s)
       primary_deadline=$((now + (CORADE_DOWNLOAD_DEADLINE - now) / 2))
+      [ "$primary_deadline" -le $((now + 120)) ] || primary_deadline=$((now + 120))
       if (CORADE_DOWNLOAD_DEADLINE=$primary_deadline; stage_primary_release "$base_url"); then
         :
       else
@@ -453,11 +572,27 @@ install_artifacts_and_restart() {
   fail "new Agent did not become healthy"
 }
 
+set_upgrade_deadline() {
+  now=$(date +%s)
+  : "${CORADE_DOWNLOAD_DEADLINE:=$((now + 1800))}"
+  case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) fail "invalid download deadline" ;; esac
+  [ "$CORADE_DOWNLOAD_DEADLINE" -gt "$now" ] || fail "upgrade download deadline expired"
+  # The released v2.0.16 worker sets start+540, then invokes this signed
+  # installer. Recognize that worker's parent script and installed CLI so an
+  # operator's explicit deadline (or the new worker's deadline) stays intact.
+  if [ -n "$CONTROL_URL" ] && [ "$CORADE_DOWNLOAD_DEADLINE" -le $((now + 540)) ] &&
+     [ -r "/proc/$PPID/cmdline" ] &&
+     tr '\000' '\n' <"/proc/$PPID/cmdline" | grep -Fxq 'download "$archive" 536870912'; then
+    case "$("$CLI_PATH" version 2>/dev/null)" in
+      "coradectl v2.0.16+"*" (built "*) CORADE_DOWNLOAD_DEADLINE=$((CORADE_DOWNLOAD_DEADLINE + 1260)) ;;
+    esac
+  fi
+}
+
 trap finish_install EXIT
 if [ "$ACTION" = "upgrade" ]; then
   [ -f "$CONFIG_FILE" ] && [ -f "$ENV_FILE" ] && service_file_exists || fail "Corade is not installed; run install first"
-  : "${CORADE_DOWNLOAD_DEADLINE:=$(($(date +%s) + 540))}"
-  case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) fail "invalid download deadline" ;; esac
+  set_upgrade_deadline
   stage_artifacts
   [ "$(date +%s)" -lt "$CORADE_DOWNLOAD_DEADLINE" ] || fail "download deadline expired before switching binaries"
   acquire_install_lock

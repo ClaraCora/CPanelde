@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	installer "github.com/ClaraCora/CPanelde"
 )
 
 //go:embed fetch-upgrade.sh
@@ -72,7 +74,7 @@ func detectUpgradeInitSystem() (upgradeInitSystem, error) {
 }
 
 func buildUpgradeCommand(ctx context.Context, initSystem upgradeInitSystem, unitSuffix, version, taskID, resultPath, panelURL string) *exec.Cmd {
-	deadline := strconv.FormatInt(time.Now().Add(9*time.Minute).Unix(), 10)
+	deadline := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10)
 	script := "export CORADE_DOWNLOAD_DEADLINE=" + deadline + "; " + buildUpgradeScript(version, taskID, resultPath, panelURL)
 	label := "corade-upgrade:" + taskID
 	if initSystem == upgradeSystemd {
@@ -113,6 +115,7 @@ func buildUpgradeScript(targetVersion, taskID, resultPath, panelURL string) stri
 		"output_file=$(mktemp) || { printf '%s failed 125\n' " + shellQuote(taskID) + " >" + shellQuote(resultPath) + " 2>/dev/null || true; printf '%s' 'could not create upgrade output file' >" + shellQuote(resultErrorPath) + " 2>/dev/null || true; exit 125; }; trap 'rm -f \"$output_file\"' EXIT; " +
 		"result_status=succeeded; result_code=0; if /bin/sh -c " + shellQuote(installer) + " >\"$output_file\" 2>&1; then :; else result_code=$?; result_status=failed; fi; " +
 		"if grep -Fq " + shellQuote("switching to the panel's signed CPP package") + " \"$output_file\"; then printf '%s\\n' " + shellQuote("Switched to the panel's signed CPP package: target="+targetVersion) + "; fi; " +
+		"grep -E '^Panel package resumed at byte [0-9]+$' \"$output_file\" || :; " +
 		"printf '%s %s (%s)\\n' " + shellQuote("Agent upgrade "+taskID) + " \"$result_status\" \"$result_code\"; " +
 		"if [ \"$result_status\" = failed ]; then " +
 		"message_tmp=" + shellQuote(resultErrorPath) + ".$$; " +
@@ -146,7 +149,7 @@ func signedUpgradeInstaller(version, panelURL string) string {
 	} else {
 		panelURL = strings.TrimRight(endpoint.String(), "/")
 	}
-	return "set -- " + shellQuote(version) + " " + shellQuote(panelURL) + "\n" + fetchUpgradeScript
+	return installer.PanelArchiveDownloader() + "set -- " + shellQuote(version) + " " + shellQuote(panelURL) + "\n" + fetchUpgradeScript
 }
 
 func shellQuote(value string) string {

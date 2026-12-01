@@ -101,7 +101,7 @@ fi
 cd "$bundle_dir"
 metadata
 archive=corade-offline-linux.tar.gz
-download "$archive" 536870912
+download_panel_archive "$base/$archive" "$archive" "$CORADE_DOWNLOAD_DEADLINE"
 verify "$archive"
 tar -xzf "$archive"
 cmp agent-version.txt corade-offline/release/agent-version.txt
