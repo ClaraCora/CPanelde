@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/ClaraCora/CPanelde/internal/releaseverify"
+	"golang.org/x/mod/semver"
 )
 
 func runVerifyRelease(args []string) error {
@@ -62,4 +68,25 @@ func downloadVerifiedArtifact(manifest releaseverify.Manifest, artifact, version
 		return err
 	}
 	return manifest.VerifyFile(artifact, destination)
+}
+
+// Validate the version of the binary that will be replaced, after acquiring
+// the shared installation lock. The signed manifest fixes the target version.
+func checkInstalledUpgradeVersion(path, target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "-v").Output()
+	if err != nil {
+		return fmt.Errorf("read installed Agent version: %w", err)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return errors.New("installed Agent returned no version")
+	}
+	current := strings.TrimPrefix(fields[0], "corade-")
+	current = "v" + strings.TrimPrefix(current, "v")
+	if !semver.IsValid(current) || !semver.IsValid(target) || semver.Compare(current, target) > 0 {
+		return errors.New("unknown or newer installed Agent version; refusing implicit downgrade")
+	}
+	return nil
 }

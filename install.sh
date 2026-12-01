@@ -322,6 +322,26 @@ finish_install() {
   exit "$code"
 }
 
+# The target is a signed stable release (or an explicitly selected local binary).
+# Compare the executable versions under the shared install lock, including when
+# an offline upgrade finished while this installer was downloading its files.
+check_upgrade_version() {
+  installed_version=$("$BINARY_PATH" -v) || fail "cannot read installed Agent version"
+  staged_version=$("$STAGED_BINARY" -v) || fail "cannot read staged Agent version"
+  awk -v current="${installed_version%% *}" -v target="${staged_version%% *}" '
+    BEGIN {
+      sub(/^corade-/, "", current); sub(/^v/, "", current); sub(/[+].*$/, "", current)
+      sub(/^corade-/, "", target); sub(/^v/, "", target); sub(/[+].*$/, "", target)
+      if (current !~ /^[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$/ || target !~ /^[0-9]+[.][0-9]+[.][0-9]+$/) exit 1
+      sub(/-.*/, "", current)
+      split(current, a, "[.]"); split(target, b, "[.]")
+      for (i=1;i<=3;i++) {
+        if (length(a[i]) != length(b[i])) exit (length(a[i]) > length(b[i]))
+        if ("x" a[i] != "x" b[i]) exit ("x" a[i] > "x" b[i])
+      }
+    }' || fail "unknown or newer installed Agent version; refusing implicit downgrade"
+}
+
 install_artifacts_and_restart() {
   # Stage on the destination filesystem so a full disk or failed copy cannot
   # truncate a live executable. The running process keeps its original inode.
@@ -356,6 +376,7 @@ if [ "$ACTION" = "upgrade" ]; then
   stage_artifacts
   [ "$(date +%s)" -lt "$CORADE_DOWNLOAD_DEADLINE" ] || fail "download deadline expired before switching binaries"
   acquire_install_lock
+  check_upgrade_version
   if [ -x "$STAGED_CLI" ]; then
     HEALTH_PORT=$("$STAGED_CLI" config health-port --config "$CONFIG_FILE") || fail "cannot read the existing health configuration"
   elif [ -x "$CLI_PATH" ] && HEALTH_PORT=$("$CLI_PATH" config health-port --config "$CONFIG_FILE"); then

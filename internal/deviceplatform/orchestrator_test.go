@@ -105,3 +105,39 @@ func TestHandleCommandsSchedulesAgentUpgrade(t *testing.T) {
 		t.Fatalf("target version = %q, want v2.0.0", targetVersion)
 	}
 }
+
+func TestUpgradeRedeliverySurvivesLostAckAndRestart(t *testing.T) {
+	cmd := platformclient.AgentCommand{ID: "upg_repeat", Type: "agent.upgrade", TargetVersion: "v2.1.0"}
+	scheduled := 0
+	path := t.TempDir() + "/state.json"
+	create := func() *Orchestrator {
+		return &Orchestrator{upgradeStatePath: path, scheduleUpgrade: func(context.Context, string, string, string) error {
+			scheduled++
+			return nil
+		}}
+	}
+	ctx := context.Background()
+	one := create()
+	one.handleCommands(ctx, []platformclient.AgentCommand{cmd, cmd})
+	restarted := create()
+	restarted.handleCommands(ctx, []platformclient.AgentCommand{cmd})
+	if scheduled != 1 {
+		t.Fatalf("starts after lost ACK and restart: %d", scheduled)
+	}
+	another := cmd
+	another.ID = "upg_other"
+	restarted.handleCommands(ctx, []platformclient.AgentCommand{another})
+	state, err := loadUpgradeState(path)
+	if err != nil || state.TaskID != cmd.ID || scheduled != 1 {
+		t.Fatalf("active task replaced: %+v, %v, %d", state, err, scheduled)
+	}
+	restarted.finishUpgradeReport()
+	create().handleCommands(ctx, []platformclient.AgentCommand{cmd})
+	if scheduled != 1 {
+		t.Fatalf("terminal receipt replayed: %d", scheduled)
+	}
+	create().handleCommands(ctx, []platformclient.AgentCommand{another})
+	if scheduled != 2 {
+		t.Fatalf("fresh task starts: %d", scheduled)
+	}
+}

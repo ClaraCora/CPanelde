@@ -18,10 +18,15 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/certificate"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/protocol/socks/socks5"
@@ -52,6 +57,11 @@ type HTTPRequest interface {
 type HTTPResponse interface {
 	GetContent() (*StringBox, error)
 	WriteTo(path string) error
+	WriteToWithProgress(path string, handler HTTPResponseWriteToProgressHandler) error
+}
+
+type HTTPResponseWriteToProgressHandler interface {
+	Update(progress int64, total int64)
 }
 
 var (
@@ -61,9 +71,11 @@ var (
 )
 
 type httpClient struct {
-	tls       tls.Config
-	client    http.Client
-	transport http.Transport
+	tls        tls.Config
+	client     http.Client
+	transport  http.Transport
+	storeScope *adapter.Scope
+	tunneled   bool
 }
 
 func NewHTTPClient() HTTPClient {
@@ -73,6 +85,18 @@ func NewHTTPClient() HTTPClient {
 	client.transport.TLSHandshakeTimeout = C.TCPTimeout
 	client.transport.TLSClientConfig = &client.tls
 	client.transport.DisableKeepAlives = true
+	if C.IsAndroid {
+		store, err := certificate.NewStore(context.Background(), logger.NOP(), option.CertificateOptions{})
+		if err != nil {
+			panic(E.Cause(err, "initialize certificate store"))
+		}
+		client.storeScope = adapter.NewScope(context.Background(), log.NewNOPFactory().Logger())
+		err = store.Start(adapter.StartStateInitialize, client.storeScope)
+		if err != nil {
+			panic(E.Cause(err, "initialize certificate store"))
+		}
+		client.tls.RootCAs = store.Pool()
+	}
 	return client
 }
 
@@ -113,6 +137,9 @@ func (c *httpClient) PinnedSHA256(sumHex string) {
 }
 
 func (c *httpClient) TrySocks5(port int32) {
+	if c.tunneled {
+		return
+	}
 	dialer := new(net.Dialer)
 	c.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		for {
@@ -145,6 +172,9 @@ func (c *httpClient) NewRequest() HTTPRequest {
 }
 
 func (c *httpClient) Close() {
+	if c.storeScope != nil {
+		c.storeScope.Close()
+	}
 	c.transport.CloseIdleConnections()
 }
 
@@ -238,4 +268,32 @@ func (h *httpResponse) WriteTo(path string) error {
 	}
 	defer file.Close()
 	return common.Error(bufio.Copy(file, h.Body))
+}
+
+func (h *httpResponse) WriteToWithProgress(path string, handler HTTPResponseWriteToProgressHandler) error {
+	defer h.Body.Close()
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return common.Error(bufio.Copy(&progressWriter{
+		writer:  file,
+		handler: handler,
+		total:   h.ContentLength,
+	}, h.Body))
+}
+
+type progressWriter struct {
+	writer  io.Writer
+	handler HTTPResponseWriteToProgressHandler
+	total   int64
+	written int64
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	w.written += int64(n)
+	w.handler.Update(w.written, w.total)
+	return n, err
 }

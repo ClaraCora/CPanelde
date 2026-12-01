@@ -37,7 +37,7 @@ func (c *Client) handleMessage(conn *clientQUICConnection, data []byte) error {
 		message := allocMessage()
 		err := decodeUDPMessage(message, data[2:])
 		if err != nil {
-			message.release()
+			message.releaseMessage()
 			return E.Cause(err, "decode UDP message")
 		}
 		conn.handleUDPMessage(message)
@@ -85,7 +85,7 @@ func (c *Client) handleUniStream(conn *clientQUICConnection, stream *quic.Receiv
 	message := allocMessage()
 	err = readUDPMessage(message, reader)
 	if err != nil {
-		message.release()
+		message.releaseMessage()
 		return err
 	}
 	conn.handleUDPMessage(message)
@@ -93,9 +93,9 @@ func (c *Client) handleUniStream(conn *clientQUICConnection, stream *quic.Receiv
 }
 
 func (c *clientQUICConnection) handleUDPMessage(message *udpMessage) {
-	c.udpAccess.RLock()
+	c.access.RLock()
 	udpConn, loaded := c.udpConnMap[message.sessionID]
-	c.udpAccess.RUnlock()
+	c.access.RUnlock()
 	if !loaded {
 		message.releaseMessage()
 		return

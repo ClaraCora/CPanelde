@@ -176,7 +176,9 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context.Context, oldTracker *ConnTracker) {
 	// Step 1: close listen sockets so no new connections arrive on old ports.
 	if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
-		_ = im.Close()
+		for _, inbound := range im.Inbounds() {
+			_ = im.Remove(inbound.Tag())
+		}
 	}
 
 	// Step 2: drain in-flight connections (best-effort).
@@ -225,8 +227,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("inbound manager not available")
 	}
 
-	router := service.FromContext[adapter.Router](s.ctx)
-	if router == nil {
+	router, ok := service.FromContext[adapter.Router](s.ctx).(interface {
+		adapter.Router
+		UpdateRules([]option.Rule, []option.RuleSet) error
+	})
+	if !ok {
 		return fmt.Errorf("router not available")
 	}
 
@@ -379,7 +384,9 @@ func (s *SingBox) stop() {
 	// for inbounds (avoids double-close), but box.Close() still tears down routers
 	// and outbounds.
 	if im := service.FromContext[adapter.InboundManager](s.ctx); im != nil {
-		_ = im.Close()
+		for _, inbound := range im.Inbounds() {
+			_ = im.Remove(inbound.Tag())
+		}
 	}
 
 	// Step 2: wait for in-flight connections to drain naturally (best-effort).

@@ -27,7 +27,7 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 	message := allocMessage()
 	err := decodeUDPMessage(message, data)
 	if err != nil {
-		message.release()
+		message.releaseMessage()
 		return E.Cause(err, "decode UDP message")
 	}
 	s.handleUDPMessage(message)

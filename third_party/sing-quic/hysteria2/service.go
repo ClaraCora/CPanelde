@@ -13,22 +13,20 @@ import (
 	"time"
 
 	"github.com/sagernet/quic-go"
-	"github.com/sagernet/quic-go/congestion"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/quic-go/quicvarint"
 	qtls "github.com/sagernet/sing-quic"
-	congestion_meta1 "github.com/sagernet/sing-quic/congestion_meta1"
 	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
 	"github.com/sagernet/sing-quic/hysteria"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
+	"github.com/sagernet/sing-quic/hysteria2/realm"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/ntp"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
@@ -40,11 +38,17 @@ type ServiceOptions struct {
 	ReceiveBPS            uint64
 	IgnoreClientBandwidth bool
 	SalamanderPassword    string
+	GeckoPassword         string
+	GeckoMinPacketSize    int
+	GeckoMaxPacketSize    int
 	TLSConfig             aTLS.ServerConfig
+	QUICOptions           qtls.QUICOptions
 	UDPDisabled           bool
 	UDPTimeout            time.Duration
 	Handler               ServerHandler
 	MasqueradeHandler     http.Handler
+	BBRProfile            string
+	RealmOptions          *realm.Options
 }
 
 type ServerHandler interface {
@@ -60,6 +64,9 @@ type Service[U comparable] struct {
 	receiveBPS            uint64
 	ignoreClientBandwidth bool
 	salamanderPassword    string
+	geckoPassword         string
+	geckoMinPacketSize    int
+	geckoMaxPacketSize    int
 	tlsConfig             aTLS.ServerConfig
 	quicConfig            *quic.Config
 	usersAccess           sync.RWMutex
@@ -69,6 +76,8 @@ type Service[U comparable] struct {
 	handler               ServerHandler
 	masqueradeHandler     http.Handler
 	quicListener          io.Closer
+	bbrProfile            congestion_meta2.Profile
+	realmServer           *realm.Server
 }
 
 func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
@@ -84,11 +93,39 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		KeepAlivePeriod:                hysteria.DefaultKeepAlivePeriod,
 		DisablePathManager:             true,
 	}
+	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	bbrProfile := congestion_meta2.ProfileStandard
+	if options.BBRProfile != "" {
+		var err error
+		bbrProfile, err = congestion_meta2.ParseProfile(options.BBRProfile)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if options.MasqueradeHandler == nil {
 		options.MasqueradeHandler = http.NotFoundHandler()
 	}
 	if len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
+	}
+	if options.GeckoPassword != "" {
+		if options.GeckoMinPacketSize == 0 {
+			options.GeckoMinPacketSize = geckoDefaultMinPacketSize
+		}
+		if options.GeckoMaxPacketSize == 0 {
+			options.GeckoMaxPacketSize = geckoDefaultMaxPacketSize
+		}
+		if options.GeckoMinPacketSize <= 0 || options.GeckoMinPacketSize > options.GeckoMaxPacketSize || options.GeckoMaxPacketSize > geckoMaxOnWireSize {
+			return nil, E.New("gecko: invalid packet size range")
+		}
+	}
+	var realmServer *realm.Server
+	if options.RealmOptions != nil {
+		var err error
+		realmServer, err = realm.NewServer(*options.RealmOptions)
+		if err != nil {
+			return nil, E.Cause(err, "create realm server")
+		}
 	}
 	return &Service[U]{
 		ctx:                   options.Context,
@@ -98,12 +135,17 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		receiveBPS:            options.ReceiveBPS,
 		ignoreClientBandwidth: options.IgnoreClientBandwidth,
 		salamanderPassword:    options.SalamanderPassword,
+		geckoPassword:         options.GeckoPassword,
+		geckoMinPacketSize:    options.GeckoMinPacketSize,
+		geckoMaxPacketSize:    options.GeckoMaxPacketSize,
 		tlsConfig:             options.TLSConfig,
 		quicConfig:            quicConfig,
 		udpDisabled:           options.UDPDisabled,
 		udpTimeout:            options.UDPTimeout,
 		handler:               options.Handler,
 		masqueradeHandler:     options.MasqueradeHandler,
+		bbrProfile:            bbrProfile,
+		realmServer:           realmServer,
 	}, nil
 }
 
@@ -125,15 +167,31 @@ func (s *Service[U]) lookupUser(password string) (U, bool) {
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
-	if s.salamanderPassword != "" {
-		conn = NewSalamanderConn(conn, []byte(s.salamanderPassword))
-	}
 	err := qtls.ConfigureHTTP3(s.tlsConfig)
 	if err != nil {
 		return err
 	}
-	listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig)
+	var options qtls.ListenOptions
+	if s.geckoPassword != "" {
+		options.PacketCodec = NewGeckoCodec([]byte(s.geckoPassword), s.geckoMinPacketSize, s.geckoMaxPacketSize)
+	} else if s.salamanderPassword != "" {
+		options.PacketCodec = NewSalamanderCodec([]byte(s.salamanderPassword))
+	}
+	options.DisableVersionNegotiationPackets = options.PacketCodec != nil
+	options.StatelessReset = options.PacketCodec == nil
+	if s.realmServer != nil {
+		var punchConn *realm.PunchPacketConn
+		punchConn, err = s.realmServer.Start(s.ctx, conn)
+		if err != nil {
+			return E.Cause(err, "start realm server")
+		}
+		options.PacketInterceptor = punchConn.InterceptPacket
+	}
+	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {
+		if s.realmServer != nil {
+			return E.Errors(err, s.realmServer.Close())
+		}
 		return err
 	}
 	s.quicListener = listener
@@ -142,9 +200,17 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 }
 
 func (s *Service[U]) Close() error {
-	return common.Close(
-		s.quicListener,
-	)
+	var realmErr error
+	if s.realmServer != nil {
+		realmErr = s.realmServer.Close()
+	}
+	return E.Errors(realmErr, common.Close(s.quicListener))
+}
+
+func (s *Service[U]) Reset() {
+	if s.realmServer != nil {
+		s.realmServer.Reset()
+	}
 }
 
 func (s *Service[U]) loopConnections(listener qtls.Listener) {
@@ -243,17 +309,9 @@ func (s *serverSession[U]) authenticate(r *http.Request) (rxAuto, first, accepte
 		if s.sendBPS > 0 && rx > s.sendBPS {
 			rx = s.sendBPS
 		}
-		s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.brutalDebug, s.logger))
+		s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.quicConn.InitialPacketSize(), s.brutalDebug, s.logger))
 	} else {
-		timeFunc := ntp.TimeFuncFromContext(s.ctx)
-		if timeFunc == nil {
-			timeFunc = time.Now
-		}
-		s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSender(
-			congestion_meta2.DefaultClock{TimeFunc: timeFunc},
-			congestion.ByteCount(s.quicConn.Config().InitialPacketSize),
-			congestion.ByteCount(congestion_meta1.InitialCongestionWindow),
-		))
+		s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithProfile(s.quicConn.InitialPacketSize(), s.bbrProfile))
 		rxAuto = true
 	}
 	s.authUser.Store(&user)
@@ -288,7 +346,11 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 	if err != nil {
 		return E.New("read TCP request")
 	}
-	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, *s.authUser.Load()), &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(destinationString).Unwrap(), nil)
+	destination := M.ParseSocksaddr(destinationString).Unwrap()
+	if len(destination.Fqdn) > 255 {
+		return E.New("fqdn too long")
+	}
+	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, *s.authUser.Load()), &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
 	return nil
 }
 
@@ -306,6 +368,13 @@ func (s *serverSession[U]) closeWithError(err error) {
 		s.logger.Debug(E.Cause(err, "connection failed"))
 	} else {
 		s.logger.Error(E.Cause(err, "connection failed"))
+	}
+	s.udpAccess.Lock()
+	udpConnMap := s.udpConnMap
+	s.udpConnMap = make(map[uint32]*udpPacketConn)
+	s.udpAccess.Unlock()
+	for _, udpConn := range udpConnMap {
+		udpConn.closeWithError(err)
 	}
 	_ = s.quicConn.CloseWithError(0, "")
 }
@@ -365,5 +434,9 @@ func (c *serverConn) RemoteAddr() net.Addr {
 
 func (c *serverConn) Close() error {
 	c.Stream.CancelRead(0)
-	return c.Stream.Close()
+	err := c.Stream.Close()
+	// quic-go's Stream.Close does not unblock a Write blocked on flow control,
+	// but a past write deadline does; buffered data and the FIN are unaffected.
+	c.Stream.SetWriteDeadline(time.Now())
+	return err
 }

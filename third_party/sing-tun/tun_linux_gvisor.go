@@ -4,10 +4,15 @@ package tun
 
 import (
 	"fmt"
+	"sync"
 
+	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/rawfile"
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/link/fdbased"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/sys/unix"
 )
@@ -74,23 +79,25 @@ func (t *NativeTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
 func (t *NativeTun) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) {
 	if t.vnetHdr {
 		ep, err := fdbased.New(&fdbased.Options{
-			FDs:               []int{t.tunFd},
-			MTU:               t.options.MTU,
-			GSOMaxSize:        gsoMaxSize,
-			GRO:               true,
-			RXChecksumOffload: true,
-			TXChecksumOffload: t.txChecksumOffload,
+			FDs:                  []int{t.tunFd},
+			MTU:                  t.options.MTU,
+			ProcessorsPerChannel: 1,
+			GSOMaxSize:           gsoMaxSize,
+			GRO:                  true,
+			RXChecksumOffload:    true,
+			TXChecksumOffload:    t.txChecksumOffload,
 		})
 		if err != nil {
 			return nil, stack.NICOptions{}, err
 		}
-		return ep, stack.NICOptions{}, nil
+		return &linuxTUNEndpoint{LinkEndpoint: ep, tun: t}, stack.NICOptions{}, nil
 	} else {
 		ep, err := fdbased.New(&fdbased.Options{
-			FDs:               []int{t.tunFd},
-			MTU:               t.options.MTU,
-			RXChecksumOffload: true,
-			TXChecksumOffload: t.txChecksumOffload,
+			FDs:                  []int{t.tunFd},
+			MTU:                  t.options.MTU,
+			ProcessorsPerChannel: 1,
+			RXChecksumOffload:    true,
+			TXChecksumOffload:    t.txChecksumOffload,
 		})
 		if err != nil {
 			return nil, stack.NICOptions{}, err
@@ -98,3 +105,77 @@ func (t *NativeTun) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) 
 		return ep, stack.NICOptions{}, nil
 	}
 }
+
+// fdbased discards the virtio header on receive, including the checksum and segment size.
+type linuxTUNEndpoint struct {
+	stack.LinkEndpoint
+	tun        *NativeTun
+	access     sync.RWMutex
+	dispatcher stack.NetworkDispatcher
+}
+
+func (e *linuxTUNEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
+	e.access.Lock()
+	start := e.dispatcher == nil && dispatcher != nil
+	e.dispatcher = dispatcher
+	e.access.Unlock()
+	if start {
+		go e.dispatchLoop()
+	}
+}
+
+func (e *linuxTUNEndpoint) IsAttached() bool {
+	e.access.RLock()
+	defer e.access.RUnlock()
+	return e.dispatcher != nil
+}
+
+func (e *linuxTUNEndpoint) dispatchLoop() {
+	buffers := make([][]byte, e.tun.BatchSize())
+	sizes := make([]int, len(buffers))
+	for i := range buffers {
+		buffers[i] = make([]byte, e.tun.options.MTU)
+	}
+	var readRetry ReadRetry
+	for {
+		n, err := e.tun.BatchRead(buffers, 0, sizes)
+		if err != nil {
+			if !IsRecoverableReadError(err) {
+				if !E.IsClosed(err) {
+					e.tun.options.Logger.Error(E.Cause(err, "batch read packet"))
+				}
+				return
+			}
+			e.tun.options.Logger.Debug(E.Cause(err, "batch read packet"))
+			readRetry.Wait()
+			continue
+		}
+		readRetry.Reset()
+		e.access.RLock()
+		dispatcher := e.dispatcher
+		e.access.RUnlock()
+		if dispatcher == nil {
+			return
+		}
+		for i := range n {
+			packet := buffers[i][:sizes[i]]
+			var protocol tcpip.NetworkProtocolNumber
+			switch header.IPVersion(packet) {
+			case header.IPv4Version:
+				protocol = header.IPv4ProtocolNumber
+			case header.IPv6Version:
+				protocol = header.IPv6ProtocolNumber
+			default:
+				continue
+			}
+			packetBuffer := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload:           buffer.MakeWithData(packet),
+				IsForwardedPacket: true,
+			})
+			dispatcher.DeliverNetworkPacket(protocol, packetBuffer)
+			packetBuffer.DecRef()
+		}
+	}
+}
+
+var _ stack.LinkEndpoint = (*linuxTUNEndpoint)(nil)

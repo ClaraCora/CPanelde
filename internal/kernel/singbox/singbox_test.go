@@ -211,3 +211,31 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 		t.Fatalf("second Write() = (%d, %v), want (0, context canceled)", n, err)
 	}
 }
+
+func TestDatagramAccountingDirectionsAndFlowLifetime(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"test": 5})
+	packet := &trackedPacketConn{us: tracker.users[5]}
+	_, read := packet.UnwrapPacketReader()
+	_, write := packet.UnwrapPacketWriter()
+	read[0](11)
+	write[0](23)
+	metadata := testInboundContext("test", "192.0.2.1")
+	flow := tracker.RoutedFlow(context.Background(), metadata, nil, nil)
+	flow.CountForward(3)
+	flow.CountReverse(7)
+	traffic, ips, active := tracker.GetUserTraffic()
+	if traffic[5] != [2]int64{14, 30} || !ips[5]["192.0.2.1"] || active != 1 {
+		t.Fatalf("traffic=%v ips=%v active=%d", traffic, ips, active)
+	}
+	flow.CloseFlow(0)
+	flow.CloseFlow(0)
+	_, _, active = tracker.GetUserTraffic()
+	if active != 0 {
+		t.Fatalf("active after close=%d", active)
+	}
+	metadata.User = ""
+	if tracker.RoutedFlow(context.Background(), metadata, nil, nil) != nil {
+		t.Fatal("anonymous flow accounted")
+	}
+}

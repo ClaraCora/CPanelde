@@ -112,7 +112,12 @@ func saveUpgradeState(path string, state upgradeState) error {
 	if err := os.Rename(temporaryPath, path); err != nil {
 		return fmt.Errorf("replace Agent upgrade state: %w", err)
 	}
-	return nil
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func loadUpgradeResult(path string) (upgradeResult, error) {

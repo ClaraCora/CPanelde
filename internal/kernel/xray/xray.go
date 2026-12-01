@@ -525,7 +525,11 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			if !ok {
 				return nil, fmt.Errorf("unsupported SS2022 method %q", nc.Cipher)
 			}
-			mu.Account = &ss2022.MemoryAccount{Key: userKey}
+			account, err := (&ss2022.Account{Key: userKey}).AsAccount()
+			if err != nil {
+				return nil, fmt.Errorf("build SS2022 account: %w", err)
+			}
+			mu.Account = account
 		} else {
 			// Traditional SS — build via getCipher path
 			ct := parseCipherType(nc.Cipher)
@@ -555,7 +559,7 @@ func parseCipherType(cipher string) shadowsocks.CipherType {
 	case "xchacha20-ietf-poly1305", "xchacha20-poly1305":
 		return shadowsocks.CipherType_XCHACHA20_POLY1305
 	case "none", "plain":
-		return shadowsocks.CipherType_NONE
+		return shadowsocks.CipherType_UNKNOWN
 	default:
 		return shadowsocks.CipherType_AES_256_GCM
 	}

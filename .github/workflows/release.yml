@@ -108,9 +108,24 @@ jobs:
           BUILD_VERSION="$VERSION+$BUILD_SHA"
           printf '%s\n' "$BUILD_VERSION" > dist/agent-version.txt
           printf '%s\n' "$GITHUB_SHA" > dist/source-sha.txt
-          cat > dist/release-manifest.json <<EOF
-          {"component":"corade","version":"$BUILD_VERSION","source_repository":"$GITHUB_REPOSITORY","source_commit":"$GITHUB_SHA"}
-          EOF
+          kernel_metadata() {
+            module=$1
+            directory=$2
+            tag=$3
+            expected_commit=$4
+            version=$(go list -m -f '{{.Version}}' "$module") || return 1
+            origin=$(go mod download -json "$module@$version") || return 1
+            commit=$(jq -er '.Origin.Hash' <<<"$origin") || return 1
+            test "$commit" = "$expected_commit" || return 1
+            tree=$(git rev-parse "HEAD:third_party/$directory") || return 1
+            jq -n --arg version "$tag" --arg upstream_commit "$commit" --arg source_tree "$tree" \
+              '{version:$version,upstream_commit:$upstream_commit,source_tree:$source_tree}'
+          }
+          xray=$(kernel_metadata github.com/xtls/xray-core xray-core v26.11.9 676eaf66f8f05d4d558ee7a74b4736623d3feeb9)
+          sing_box=$(kernel_metadata github.com/sagernet/sing-box sing-box v1.14.6 a713aee3058f97f3facc98e85244a3e73c82dca1)
+          jq -n --arg version "$BUILD_VERSION" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            --argjson xray "$xray" --argjson sing_box "$sing_box" \
+            '{component:"corade",version:$version,source_repository:$repo,source_commit:$sha,kernels:{xray:$xray,"sing-box":$sing_box}}' > dist/release-manifest.json
 
           test -n "$RELEASE_SIGNING_PRIVATE_KEY" || { echo "RELEASE_SIGNING_PRIVATE_KEY is not configured" >&2; exit 1; }
           umask 077

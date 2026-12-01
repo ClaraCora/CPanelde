@@ -8,7 +8,7 @@ touch /run/openrc/softlevel /tmp/corade-health/healthz
 cat >/tmp/corade-good <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-v" ]; then
-  echo test-v1
+  echo v2.0.0
   exit 0
 fi
 exec httpd -f -p 65530 -h /tmp/corade-health
@@ -17,12 +17,13 @@ EOF
 cat >/tmp/corade-bad <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-v" ]; then
-  echo test-bad
+  echo v2.0.2
   exit 0
 fi
 exit 1
 EOF
-chmod 755 /tmp/corade-good /tmp/corade-bad
+sed 's/v2.0.0/v2.0.1/' /tmp/corade-good >/tmp/corade-update
+chmod 755 /tmp/corade-good /tmp/corade-update /tmp/corade-bad
 
 /bin/sh /src/install.sh \
   --control-url https://panel.example.com \
@@ -43,12 +44,23 @@ if [ -x /usr/local/bin/coradectl ]; then
   coradectl restart
 fi
 
+sha256sum /etc/corade/config.yml /etc/corade/agent.env /etc/init.d/corade >/tmp/corade-files.sha256
+/bin/sh /src/install.sh upgrade --binary /tmp/corade-update
+rc-service --quiet corade status
+test "$(/usr/local/bin/corade -v)" = "v2.0.1"
+cmp /tmp/corade-update /usr/local/bin/corade
+curl --fail --silent http://127.0.0.1:65530/healthz >/dev/null
+sha256sum -c /tmp/corade-files.sha256
+
 if /bin/sh /src/install.sh upgrade --binary /tmp/corade-bad; then
   echo "upgrade with an unhealthy binary unexpectedly succeeded" >&2
   exit 1
 fi
 
 rc-service --quiet corade status
-test "$(/usr/local/bin/corade -v)" = "test-v1"
+test "$(/usr/local/bin/corade -v)" = "v2.0.1"
+cmp /tmp/corade-update /usr/local/bin/corade
 curl --fail --silent http://127.0.0.1:65530/healthz >/dev/null
+sha256sum -c /tmp/corade-files.sha256
+test ! -e /run/lock/corade-offline-upgrade.lock
 rc-service corade stop

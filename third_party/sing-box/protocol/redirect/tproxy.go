@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -13,12 +14,13 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/udpnat2"
+	"github.com/sagernet/sing/service"
 )
 
 func RegisterTProxy(registry *inbound.Registry) {
@@ -31,7 +33,7 @@ type TProxy struct {
 	router   adapter.Router
 	logger   log.ContextLogger
 	listener *listener.Listener
-	udpNat   *udpnat.Service
+	udpNat   *tun.UDPNat
 }
 
 func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
@@ -47,7 +49,16 @@ func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLog
 	} else {
 		udpTimeout = C.UDPTimeout
 	}
-	tproxy.udpNat = udpnat.New(tproxy, tproxy.preparePacketConnection, udpTimeout, false)
+	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+	tproxy.udpNat = tun.NewUDPNat(tun.UDPNatOptions{
+		Handler:         tproxy,
+		Prepare:         tproxy.preparePacketConnection,
+		Timeout:         udpTimeout,
+		Mapping:         tun.NATMapping(options.UDPMapping),
+		Filtering:       tun.NATFiltering(options.UDPFiltering),
+		MaxSize:         options.UDPNATMax,
+		InterfaceFinder: networkManager.InterfaceFinder(),
+	})
 	tproxy.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
@@ -60,18 +71,28 @@ func NewTProxy(ctx context.Context, router adapter.Router, logger log.ContextLog
 	return tproxy, nil
 }
 
-func (t *TProxy) Start(stage adapter.StartStage) error {
+func (t *TProxy) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	return t.listener.Start()
+	err := t.udpNat.Start()
+	if err != nil {
+		return err
+	}
+	scope.Add(t.udpNat.Close)
+	err = t.listener.Start()
+	if err != nil {
+		return err
+	}
+	scope.Add(t.listener.Close)
+	return nil
 }
 
-func (t *TProxy) Close() error {
-	return t.listener.Close()
+func (t *TProxy) InterfaceUpdated(ctx context.Context) {
+	t.udpNat.Purge()
 }
 
-func (t *TProxy) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (t *TProxy) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = t.Tag()
 	metadata.InboundType = t.Type()
 	metadata.Destination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
@@ -91,7 +112,7 @@ func (t *TProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, s
 	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (t *TProxy) NewPacketEx(buffer *buf.Buffer, oob []byte, source M.Socksaddr) {
+func (t *TProxy) NewPacket(buffer *buf.Buffer, oob []byte, source M.Socksaddr) {
 	destination, err := redir.GetOriginalDestinationFromOOB(oob)
 	if err != nil {
 		t.logger.Warn("process packet from ", source, ": get tproxy destination: ", err)
@@ -109,7 +130,7 @@ func (t *TProxy) preparePacketConnection(source M.Socksaddr, destination M.Socks
 		destination: destination,
 	}
 	return true, ctx, writer, func(it error) {
-		common.Close(common.PtrOrNil(writer.conn))
+		writer.close()
 	}
 }
 
@@ -118,33 +139,58 @@ type tproxyPacketWriter struct {
 	listener    *listener.Listener
 	source      netip.AddrPort
 	destination M.Socksaddr
+	access      sync.Mutex
 	conn        *net.UDPConn
+	closed      bool
 }
 
 func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
-	if w.listener.ListenOptions().NetNs == "" {
-		conn := w.conn
-		if w.destination == destination && conn != nil {
-			_, err := conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
-			if err != nil {
-				w.conn = nil
-			}
+	if destination != w.destination {
+		conn, err := w.listenPacket(destination)
+		if err != nil {
 			return err
 		}
+		defer conn.Close()
+		return common.Error(conn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
 	}
+	conn, err := w.cachedConn()
+	if err != nil {
+		return err
+	}
+	return common.Error(conn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
+}
+
+func (w *tproxyPacketWriter) cachedConn() (*net.UDPConn, error) {
+	w.access.Lock()
+	defer w.access.Unlock()
+	if w.closed {
+		return nil, net.ErrClosed
+	}
+	if w.conn == nil {
+		conn, err := w.listenPacket(w.destination)
+		if err != nil {
+			return nil, err
+		}
+		w.conn = conn
+	}
+	return w.conn, nil
+}
+
+func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn, error) {
 	var listenConfig net.ListenConfig
 	listenConfig.Control = control.Append(listenConfig.Control, control.ReuseAddr())
 	listenConfig.Control = control.Append(listenConfig.Control, redir.TProxyWriteBack())
 	packetConn, err := w.listener.ListenPacket(listenConfig, w.ctx, "udp", destination.String())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	udpConn := packetConn.(*net.UDPConn)
-	if w.listener.ListenOptions().NetNs == "" && w.destination == destination {
-		w.conn = udpConn
-	} else {
-		defer udpConn.Close()
-	}
-	return common.Error(udpConn.WriteToUDPAddrPort(buffer.Bytes(), w.source))
+	return packetConn.(*net.UDPConn), nil
+}
+
+func (w *tproxyPacketWriter) close() {
+	w.access.Lock()
+	defer w.access.Unlock()
+	w.closed = true
+	common.Close(common.PtrOrNil(w.conn))
 }

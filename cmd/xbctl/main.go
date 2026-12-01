@@ -472,6 +472,9 @@ func runUpgrade(args []string) error {
 	hadBinary := fileExists(defaultBinaryPath)
 	hadCLI := fileExists(defaultCLIPath)
 	if hadBinary {
+		if err := checkInstalledUpgradeVersion(defaultBinaryPath, version); err != nil {
+			return err
+		}
 		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
 		}

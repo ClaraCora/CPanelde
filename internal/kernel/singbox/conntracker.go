@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -714,16 +715,49 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
 }
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
 func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
 func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+
+// TUN forwarding has separate callbacks from the proxy TCP and UDP paths.
+func (t *ConnTracker) RoutedFlow(_ context.Context, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
+	if metadata.User == "" {
+		return nil
+	}
+	t.usersMu.RLock()
+	uid, known := t.uuidMap[metadata.User]
+	stats := t.users[uid]
+	t.usersMu.RUnlock()
+	if !known || stats == nil {
+		return nil
+	}
+	ip := metadata.Source.Addr.String()
+	stats.addConn(ip)
+	return &trackedFlow{stats: stats, sourceIP: ip}
+}
+
+type trackedFlow struct {
+	stats    *userStats
+	sourceIP string
+	closed   atomic.Bool
+}
+
+func (*trackedFlow) AttachFlow(tun.FlowHandle) {}
+func (*trackedFlow) FlowEstablished()          {}
+func (f *trackedFlow) CountForward(n int)      { f.stats.upload.Add(int64(n)) }
+func (f *trackedFlow) CountReverse(n int)      { f.stats.download.Add(int64(n)) }
+func (f *trackedFlow) CloseFlow(tun.FlowCloseReason) {
+	if f.closed.CompareAndSwap(false, true) {
+		f.stats.removeConn(f.sourceIP)
+	}
+}

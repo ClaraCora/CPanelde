@@ -177,3 +177,22 @@ func TestDownloadVerifiedArtifactUsesSelectedManifest(t *testing.T) {
 		t.Fatal("accepted an artifact from a different release")
 	}
 }
+
+func TestOnlineUpgradeVersionGuard(t *testing.T) {
+	for _, tc := range []struct {
+		current, target string
+		allowed         bool
+	}{
+		{"v2.0.14+build", "v2.0.14", true}, {"v2.0.14", "v2.0.15", true},
+		{"v2.0.15", "v2.0.14+build", false}, {"v3.0.0-rc.1", "v2.0.14", false},
+		{"v2.0.14-rc.1", "v2.0.14", true}, {"unknown", "v2.0.14", false},
+	} {
+		path := filepath.Join(t.TempDir(), "corade")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho '"+tc.current+" (built fixture)'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if ok := checkInstalledUpgradeVersion(path, tc.target) == nil; ok != tc.allowed {
+			t.Errorf("%s -> %s allowed=%v", tc.current, tc.target, ok)
+		}
+	}
+}

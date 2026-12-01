@@ -91,6 +91,20 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected release asset set'):
             self.build()
 
+    def test_signed_kernel_provenance(self):
+        path = self.release/'release-manifest.json'
+        meta = json.loads(path.read_bytes())
+        kernel = {'version': 'v1.2.3', 'upstream_commit': '1'*40, 'source_tree': '2'*40}
+        meta['kernels'] = {name: dict(kernel) for name in ('xray', 'sing-box')}
+        path.write_text(json.dumps(meta))
+        self.sign_release()
+        self.build()
+        del meta['kernels']['xray']['source_tree']
+        path.write_text(json.dumps(meta))
+        self.sign_release()
+        with self.assertRaisesRegex(ValueError, 'kernel metadata'):
+            self.build()
+
     def test_wrong_source_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'source does not match'):
             builder.build(self.release, self.output, self.key, self.public, '0'*40)

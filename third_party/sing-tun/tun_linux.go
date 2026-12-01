@@ -9,13 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
 
 	"github.com/sagernet/netlink"
-	"github.com/sagernet/sing-tun/internal/gtcpip/checksum"
-	"github.com/sagernet/sing-tun/internal/gtcpip/header"
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -34,45 +35,56 @@ type NativeTun struct {
 	iovecsOutputDefault []unix.Iovec
 	interfaceCallback   *list.Element[DefaultInterfaceUpdateCallback]
 	options             Options
-	ruleIndex6          []int
 	readAccess          sync.Mutex
 	writeAccess         sync.Mutex
 	vnetHdr             bool
-	writeBuffer         []byte
+	readBuffer          []byte
+	readRawConn         syscall.RawConn
+	pendingPayload      []byte
+	pendingOptions      GSOOptions
+	pendingSegment      int
 	vnetHdrWriteBuf     []byte
 	gsoToWrite          []int
 	tcpGROTable         *tcpGROTable
-	udpGroAccess        sync.Mutex
 	udpGROTable         *udpGROTable
 	gro                 groDisablementFlags
 	txChecksumOffload   bool
 }
 
 func New(options Options) (Tun, error) {
-	var nativeTun *NativeTun
 	if options.FileDescriptor == 0 {
-		tunFd, err := open(options.Name, options.GSO)
+		return execInNetworkNamespace(options.NetNs, func() (Tun, error) {
+			tunFd, err := open(options.Name, options.GSO)
+			if err != nil {
+				return nil, E.Cause(err, "open tun")
+			}
+			tunLink, err := netlink.LinkByName(options.Name)
+			if err != nil {
+				return nil, E.Errors(err, unix.Close(tunFd))
+			}
+			nativeTun := &NativeTun{
+				tunFd:   tunFd,
+				tunFile: os.NewFile(uintptr(tunFd), "tun"),
+				options: options,
+			}
+			err = nativeTun.configure(tunLink)
+			if err != nil {
+				return nil, E.Errors(err, unix.Close(tunFd))
+			}
+			return nativeTun, nil
+		})
+	}
+	nativeTun := &NativeTun{
+		tunFd:   options.FileDescriptor,
+		tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
+		options: options,
+	}
+	if options.GSO {
+		err := nativeTun.enableGSO()
 		if err != nil {
-			return nil, err
-		}
-		tunLink, err := netlink.LinkByName(options.Name)
-		if err != nil {
-			return nil, E.Errors(err, unix.Close(tunFd))
-		}
-		nativeTun = &NativeTun{
-			tunFd:   tunFd,
-			tunFile: os.NewFile(uintptr(tunFd), "tun"),
-			options: options,
-		}
-		err = nativeTun.configure(tunLink)
-		if err != nil {
-			return nil, E.Errors(err, unix.Close(tunFd))
-		}
-	} else {
-		nativeTun = &NativeTun{
-			tunFd:   options.FileDescriptor,
-			tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
-			options: options,
+			if options.Logger != nil {
+				options.Logger.Warn(err)
+			}
 		}
 	}
 	return nativeTun, nil
@@ -93,12 +105,12 @@ func init() {
 func open(name string, vnetHdr bool) (int, error) {
 	fd, err := unix.Open(controlPath, unix.O_RDWR, 0)
 	if err != nil {
-		return -1, err
+		return -1, E.Cause(err, "open ", controlPath)
 	}
 	ifr, err := unix.NewIfreq(name)
 	if err != nil {
 		unix.Close(fd)
-		return 0, err
+		return 0, E.Cause(err, "create ifreq")
 	}
 	flags := unix.IFF_TUN | unix.IFF_NO_PI
 	if vnetHdr {
@@ -108,12 +120,12 @@ func open(name string, vnetHdr bool) (int, error) {
 	err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr)
 	if err != nil {
 		unix.Close(fd)
-		return 0, err
+		return 0, E.Cause(err, "TUNSETIFF")
 	}
 	err = unix.SetNonblock(fd, true)
 	if err != nil {
 		unix.Close(fd)
-		return 0, err
+		return 0, E.Cause(err, "set nonblock")
 	}
 	return fd, nil
 }
@@ -123,7 +135,7 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	if errors.Is(err, unix.EPERM) {
 		return nil
 	} else if err != nil {
-		return err
+		return E.Cause(err, "set mtu")
 	}
 	if !t.options.EXP_ExternalConfiguration {
 		if len(t.options.Inet4Address) > 0 {
@@ -131,7 +143,7 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 				addr4, _ := netlink.ParseAddr(address.String())
 				err = netlink.AddrAdd(tunLink, addr4)
 				if err != nil && !errors.Is(err, unix.EEXIST) {
-					return err
+					return E.Cause(err, "add address ", address)
 				}
 			}
 		}
@@ -140,7 +152,7 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 				addr6, _ := netlink.ParseAddr(address.String())
 				err = netlink.AddrAdd(tunLink, addr6)
 				if err != nil && !errors.Is(err, unix.EEXIST) {
-					return err
+					return E.Cause(err, "add address ", address)
 				}
 			}
 		}
@@ -165,12 +177,12 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 		var txChecksumOffload bool
 		txChecksumOffload, err = checkChecksumOffload(t.options.Name, unix.ETHTOOL_GTXCSUM)
 		if err != nil {
-			return err
+			return E.Cause(err, "check tx checksum offload")
 		}
 		if !txChecksumOffload {
 			err = setChecksumOffload(t.options.Name, unix.ETHTOOL_STXCSUM)
 			if err != nil {
-				return err
+				return E.Cause(err, "set tx checksum offload")
 			}
 		}
 		t.txChecksumOffload = true
@@ -187,23 +199,35 @@ func (t *NativeTun) enableGSO() error {
 	if !vnetHdrEnabled {
 		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
 	}
-	err = setTCPOffload(t.tunFd)
-	if err != nil {
-		return E.Cause(err, "enable TCP offload")
-	}
 	t.vnetHdr = true
-	t.writeBuffer = make([]byte, virtioNetHdrLen+int(gsoMaxSize))
+	t.readBuffer = make([]byte, virtioNetHdrLen+gsoMaxSize)
 	t.tcpGROTable = newTCPGROTable()
 	t.udpGROTable = newUDPGROTable()
-	err = setUDPOffload(t.tunFd)
+	err = setTCPOffload(t.tunFd)
 	if err != nil {
+		if !(errors.Is(err, unix.EPERM) && t.options.FileDescriptor != 0) {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(E.Cause(err, "enable offload: set tcp offload"))
+			}
+			t.gro.disableTCPGRO()
+			t.gro.disableUDPGRO()
+		}
+	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
+	}
+	t.readRawConn, err = t.tunFile.SyscallConn()
+	if err != nil {
+		return E.Cause(err, "enable offload: get raw conn")
 	}
 	return nil
 }
 
 func (t *NativeTun) probeTCPGRO() error {
-	ipPort := netip.AddrPortFrom(t.options.Inet4Address[0].Addr(), 0)
+	probeAddr := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	if len(t.options.Inet4Address) > 0 {
+		probeAddr = t.options.Inet4Address[0].Addr()
+	}
+	ipPort := netip.AddrPortFrom(probeAddr, 0)
 	fingerprint := []byte("sing-tun-probe-tun-gro")
 	segmentSize := len(fingerprint)
 	iphLen := 20
@@ -239,7 +263,10 @@ func (t *NativeTun) probeTCPGRO() error {
 		tcpH.SetChecksum(^tcpH.CalculateChecksum(pseudoCsum))
 	}
 	_, err := t.BatchWrite(bufs, virtioNetHdrLen)
-	return err
+	if err != nil {
+		return E.Cause(err, "batch write")
+	}
+	return nil
 }
 
 func (t *NativeTun) Name() (string, error) {
@@ -257,24 +284,19 @@ func (t *NativeTun) Name() (string, error) {
 }
 
 func (t *NativeTun) Start() error {
-	if t.options.FileDescriptor != 0 {
-		return nil
+	if t.options.FileDescriptor == 0 {
+		if !t.options.EXP_ExternalConfiguration && t.options.NetNs == "" {
+			t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
+		}
+		err := runInNetworkNamespace(t.options.NetNs, t.start)
+		if err != nil {
+			return err
+		}
 	}
-	if !t.options.EXP_ExternalConfiguration {
-		t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
-	}
-	tunLink, err := netlink.LinkByName(t.options.Name)
-	if err != nil {
-		return err
-	}
-
-	err = netlink.LinkSetUp(tunLink)
-	if err != nil {
-		return err
-	}
-
-	if t.vnetHdr && len(t.options.Inet4Address) > 0 {
-		err = t.probeTCPGRO()
+	// The kernel rejects writes with EIO while the device is not up (tun_get_user),
+	// so the probe must run after LinkSetUp.
+	if t.vnetHdr && t.gro.canTCPGRO() {
+		err := t.probeTCPGRO()
 		if err != nil {
 			t.gro.disableTCPGRO()
 			t.gro.disableUDPGRO()
@@ -283,14 +305,32 @@ func (t *NativeTun) Start() error {
 			}
 		}
 	}
+	return nil
+}
+
+func (t *NativeTun) start() error {
+	tunLink, err := netlink.LinkByName(t.options.Name)
+	if err != nil {
+		return E.Cause(err, "find tun interface")
+	}
+
+	err = netlink.LinkSetUp(tunLink)
+	if err != nil {
+		return E.Cause(err, "set tun up")
+	}
 
 	if t.options.EXP_ExternalConfiguration {
 		return nil
 	}
 
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+t.options.Name+"/rp_filter", []byte("2"), 0o644)
+
 	if t.options.IPRoute2TableIndex == 0 {
 		for {
-			t.options.IPRoute2TableIndex = int(rand.Uint32())
+			t.options.IPRoute2TableIndex = int(rand.Uint32() & 0x7fffffff)
+			if t.options.IPRoute2TableIndex <= 255 {
+				continue
+			}
 			routeList, fErr := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{Table: t.options.IPRoute2TableIndex}, netlink.RT_FILTER_TABLE)
 			if len(routeList) == 0 || fErr != nil {
 				break
@@ -301,7 +341,7 @@ func (t *NativeTun) Start() error {
 	err = t.setRoute(tunLink)
 	if err != nil {
 		_ = t.unsetRoute0(tunLink)
-		return err
+		return E.Cause(err, "set routes")
 	}
 
 	err = t.unsetRules()
@@ -311,10 +351,15 @@ func (t *NativeTun) Start() error {
 	err = t.setRules()
 	if err != nil {
 		_ = t.unsetRules()
-		return err
+		return E.Cause(err, "set rules")
 	}
 
-	t.setSearchDomainForSystemdResolved()
+	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
+		err = t.setSearchDomainForSystemdResolved()
+		if err != nil {
+			return E.Cause(err, "set search domain")
+		}
+	}
 
 	if t.options.AutoRoute && runtime.GOOS == "android" {
 		t.interfaceCallback = t.options.InterfaceMonitor.RegisterCallback(t.routeUpdate)
@@ -329,49 +374,35 @@ func (t *NativeTun) Close() error {
 	if t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
-	t.unsetSearchDomainForSystemdResolved()
-	t.unsetAddresses()
-	return E.Errors(t.unsetRoute(), t.unsetRules(), common.Close(common.PtrOrNil(t.tunFile)))
+	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
+		t.unsetSearchDomainForSystemdResolved()
+	}
+	return E.Errors(runInNetworkNamespace(t.options.NetNs, func() error {
+		t.unsetAddresses()
+		return E.Errors(t.unsetRoute(), t.unsetRules())
+	}), common.Close(common.PtrOrNil(t.tunFile)))
 }
 
 func (t *NativeTun) Read(p []byte) (n int, err error) {
-	if t.vnetHdr {
-		n, err = t.tunFile.Read(t.writeBuffer)
-		if err != nil {
-			if errors.Is(err, syscall.EBADFD) {
-				err = os.ErrClosed
-			}
-			return
-		}
-		var sizes [1]int
-		n, err = handleVirtioRead(t.writeBuffer[:n], [][]byte{p}, sizes[:], 0)
-		if err != nil {
-			return
-		}
-		if n == 0 {
-			return
-		}
-		n = sizes[0]
-		return
-	} else {
+	if !t.vnetHdr {
 		return t.tunFile.Read(p)
 	}
+	var sizes [1]int
+	_, err = t.BatchRead([][]byte{p}, 0, sizes[:])
+	return sizes[0], err
 }
 
-// handleVirtioRead splits in into bufs, leaving offset bytes at the front of
-// each buffer. It mutates sizes to reflect the size of each element of bufs,
-// and returns the number of packets read.
-func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, error) {
+func parseVirtioRead(in []byte) ([]byte, GSOOptions, error) {
 	var hdr virtioNetHdr
 	err := hdr.decode(in)
 	if err != nil {
-		return 0, err
+		return nil, GSOOptions{}, err
 	}
 	in = in[virtioNetHdrLen:]
 
 	options, err := hdr.toGSOOptions()
 	if err != nil {
-		return 0, err
+		return nil, GSOOptions{}, err
 	}
 
 	// Don't trust HdrLen from the kernel as it can be equal to the length
@@ -382,18 +413,18 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 		options.HdrLen = options.CsumStart + 8
 	} else if options.GSOType != GSONone {
 		if len(in) <= int(options.CsumStart+12) {
-			return 0, errors.New("packet is too short")
+			return nil, GSOOptions{}, errors.New("packet is too short")
 		}
 
 		tcpHLen := uint16(in[options.CsumStart+12] >> 4 * 4)
 		if tcpHLen < 20 || tcpHLen > 60 {
 			// A TCP header must be between 20 and 60 bytes in length.
-			return 0, fmt.Errorf("tcp header len is invalid: %d", tcpHLen)
+			return nil, GSOOptions{}, fmt.Errorf("tcp header len is invalid: %d", tcpHLen)
 		}
 		options.HdrLen = options.CsumStart + tcpHLen
 	}
 
-	return GSOSplit(in, options, bufs, sizes, offset)
+	return in, options, nil
 }
 
 func (t *NativeTun) Write(p []byte) (n int, err error) {
@@ -428,21 +459,72 @@ func (t *NativeTun) BatchSize() int {
 	return idealBatchSize
 }
 
-func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (n int, err error) {
+func (t *NativeTun) BatchRead(buffers [][]byte, offset int, readN []int) (int, error) {
 	t.readAccess.Lock()
 	defer t.readAccess.Unlock()
-	n, err = t.tunFile.Read(t.writeBuffer)
-	if err != nil {
-		return
+	var used int
+	for used < len(buffers) {
+		if t.pendingPayload == nil {
+			var (
+				readLength int
+				err        error
+			)
+			if used == 0 {
+				readLength, err = t.tunFile.Read(t.readBuffer)
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				readLength, err = t.readNonblocking(t.readBuffer)
+				if err != nil || readLength == 0 {
+					break
+				}
+			}
+			t.pendingPayload, t.pendingOptions, err = parseVirtioRead(t.readBuffer[:readLength])
+			if err != nil {
+				continue
+			}
+			t.pendingSegment = 0
+		}
+		count, err := GSOSplit(t.pendingPayload, t.pendingOptions, t.pendingSegment, buffers[used:], readN[used:], offset)
+		used += count
+		if errors.Is(err, ErrTooManySegments) {
+			t.pendingSegment += count
+			break
+		}
+		t.pendingPayload = nil
 	}
-	return handleVirtioRead(t.writeBuffer[:n], buffers, readN, offset)
+	return used, nil
+}
+
+func (t *NativeTun) readNonblocking(buffer []byte) (int, error) {
+	var (
+		readLength int
+		readErr    error
+	)
+	controlErr := t.readRawConn.Read(func(fd uintptr) bool {
+		readLength, readErr = syscall.Read(int(fd), buffer)
+		return true
+	})
+	if controlErr != nil {
+		return 0, controlErr
+	}
+	if readErr != nil {
+		if readErr == syscall.EAGAIN {
+			return 0, nil
+		}
+		return 0, readErr
+	}
+	return readLength, nil
 }
 
 func (t *NativeTun) BatchWrite(buffers [][]byte, offset int) (int, error) {
 	t.writeAccess.Lock()
 	defer func() {
-		t.tcpGROTable.reset()
-		t.udpGROTable.reset()
+		if t.vnetHdr {
+			t.tcpGROTable.reset()
+			t.udpGROTable.reset()
+		}
 		t.writeAccess.Unlock()
 	}()
 	var (
@@ -496,22 +578,27 @@ func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
 		t.options = tunOptions
 		return nil
 	}
-	tunLink, err := netlink.LinkByName(t.options.Name)
-	if err != nil {
-		return err
-	}
-	err = t.unsetRoute0(tunLink)
-	if err != nil {
-		return err
-	}
-	t.options = tunOptions
-	return t.setRoute(tunLink)
+	return runInNetworkNamespace(t.options.NetNs, func() error {
+		tunLink, err := netlink.LinkByName(t.options.Name)
+		if err != nil {
+			return E.Cause(err, "find tun interface")
+		}
+		err = t.unsetRoute0(tunLink)
+		if err != nil {
+			return E.Cause(err, "unset old routes")
+		}
+		t.options = tunOptions
+		return t.setRoute(tunLink)
+	})
 }
 
 func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
 	routeRanges, err := t.options.BuildAutoRouteRanges(false)
 	if err != nil {
-		return nil, err
+		return nil, E.Cause(err, "build auto route ranges")
+	}
+	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && len(t.options.Inet6RouteAddress) == 0 {
+		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
 	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
@@ -538,13 +625,11 @@ func (t *NativeTun) nextIndex6() int {
 	}
 	var minIndex int
 	for _, rule := range ruleList {
-		if rule.Priority > 0 && (minIndex == 0 || rule.Priority < minIndex) {
+		if rule.Priority > redirectRouteRulePriority && (minIndex == 0 || rule.Priority < minIndex) {
 			minIndex = rule.Priority
 		}
 	}
-	minIndex--
-	t.ruleIndex6 = append(t.ruleIndex6, minIndex)
-	return minIndex
+	return max(minIndex-1, redirectRouteRulePriority+1)
 }
 
 func (t *NativeTun) rules() []*netlink.Rule {
@@ -584,11 +669,13 @@ func (t *NativeTun) rules() []*netlink.Rule {
 	priority6 := priority
 
 	if t.options.AutoRedirectMarkMode {
+		markMask := int(t.options.AutoRedirectInputMark | t.options.AutoRedirectOutputMark | t.options.AutoRedirectResetMark)
 		if p4 {
 			it = netlink.NewRule()
 			it.Priority = priority
 			it.Mark = t.options.AutoRedirectOutputMark
 			it.MarkSet = true
+			it.Mask = markMask
 			it.Goto = priority + 2
 			it.Family = unix.AF_INET
 			rules = append(rules, it)
@@ -613,6 +700,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it.Priority = priority6
 			it.Mark = t.options.AutoRedirectOutputMark
 			it.MarkSet = true
+			it.Mask = markMask
 			it.Goto = priority6 + 2
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
@@ -637,6 +725,10 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		if p4 {
 			it = netlink.NewRule()
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
+			it.Mark = t.options.AutoRedirectOutputMark
+			it.MarkSet = true
+			it.Mask = markMask
+			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET
 			rules = append(rules, it)
@@ -644,6 +736,10 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		if p6 {
 			it = netlink.NewRule()
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
+			it.Mark = t.options.AutoRedirectOutputMark
+			it.MarkSet = true
+			it.Mask = markMask
+			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
@@ -680,6 +776,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 	}
 	if len(t.options.IncludeInterface) > 0 {
 		matchPriority := priority + 2
+		matchPriority6 := priority6 + 2
 		for _, includeInterface := range t.options.IncludeInterface {
 			if p4 {
 				it = netlink.NewRule()
@@ -693,7 +790,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 				it = netlink.NewRule()
 				it.Priority = priority6
 				it.IifName = includeInterface
-				it.Goto = matchPriority
+				it.Goto = matchPriority6
 				it.Family = unix.AF_INET6
 				rules = append(rules, it)
 			}
@@ -727,7 +824,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			priority6++
 
 			it = netlink.NewRule()
-			it.Priority = matchPriority
+			it.Priority = matchPriority6
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
 			priority6++
@@ -896,6 +993,17 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		// priority++
 	}
 	if p6 {
+		for _, address := range t.options.Inet6Address {
+			it = netlink.NewRule()
+			it.Priority = priority6
+			it.IifName = "lo"
+			it.Src = address.Masked()
+			it.Table = t.options.IPRoute2TableIndex
+			it.Family = unix.AF_INET6
+			rules = append(rules, it)
+		}
+		priority6++
+
 		it = netlink.NewRule()
 		it.Priority = priority6
 		it.IifName = t.options.Name
@@ -918,17 +1026,6 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		it.Goto = nopPriority
 		it.Family = unix.AF_INET6
 		rules = append(rules, it)
-		priority6++
-
-		for _, address := range t.options.Inet6Address {
-			it = netlink.NewRule()
-			it.Priority = priority6
-			it.IifName = "lo"
-			it.Src = address.Masked()
-			it.Table = t.options.IPRoute2TableIndex
-			it.Family = unix.AF_INET6
-			rules = append(rules, it)
-		}
 		priority6++
 
 		it = netlink.NewRule()
@@ -956,7 +1053,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 func (t *NativeTun) setRoute(tunLink netlink.Link) error {
 	routes, err := t.routes(tunLink)
 	if err != nil {
-		return err
+		return E.Cause(err, "build routes")
 	}
 	for i, route := range routes {
 		err := netlink.RouteAdd(&route)
@@ -968,10 +1065,28 @@ func (t *NativeTun) setRoute(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) setRules() error {
+	var uidRangeChecked bool
 	for i, rule := range t.rules() {
 		err := netlink.RuleAdd(rule)
 		if err != nil {
+			if rule.Type == unix.FR_ACT_UNREACHABLE && errors.Is(err, unix.EAFNOSUPPORT) {
+				socketFd, socketErr := unix.Socket(rule.Family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+				if socketErr == nil {
+					unix.Close(socketFd)
+				} else if errors.Is(socketErr, unix.EAFNOSUPPORT) {
+					continue
+				}
+			}
 			return E.Cause(err, "add rule ", i, "/", len(t.rules()))
+		}
+		if rule.UIDRange != nil && !uidRangeChecked {
+			uidRangeChecked = true
+			installedRules, listErr := netlink.RuleListFiltered(rule.Family, &netlink.Rule{Priority: rule.Priority}, netlink.RT_FILTER_PRIORITY)
+			if listErr == nil && !slices.ContainsFunc(installedRules, func(it netlink.Rule) bool {
+				return it.UIDRange != nil
+			}) {
+				return E.New("uid range rules are not supported by the kernel (Linux 4.10 or later is required)")
+			}
 		}
 	}
 	return nil
@@ -983,7 +1098,7 @@ func (t *NativeTun) unsetRoute() error {
 	}
 	tunLink, err := netlink.LinkByName(t.options.Name)
 	if err != nil {
-		return err
+		return E.Cause(err, "find tun interface")
 	}
 	return t.unsetRoute0(tunLink)
 }
@@ -1001,30 +1116,33 @@ func (t *NativeTun) unsetRules() error {
 	if t.options.FileDescriptor > 0 {
 		return nil
 	}
-	if len(t.ruleIndex6) > 0 {
-		for _, index := range t.ruleIndex6 {
-			ruleToDel := netlink.NewRule()
-			ruleToDel.Family = unix.AF_INET6
-			ruleToDel.Priority = index
-			err := netlink.RuleDel(ruleToDel)
-			if err != nil {
-				return E.Cause(err, "unset rule6 ", index)
-			}
+	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && t.options.IPRoute2TableIndex != 0 {
+		ruleToDel := netlink.NewRule()
+		ruleToDel.Family = unix.AF_INET6
+		ruleToDel.OifName = t.options.Name
+		ruleToDel.Table = t.options.IPRoute2TableIndex
+		err := netlink.RuleDel(ruleToDel)
+		if err != nil && !errors.Is(err, unix.ENOENT) {
+			return E.Cause(err, "unset rule6")
 		}
-		t.ruleIndex6 = nil
 	}
 	if t.options.AutoRoute {
 		ruleList, err := netlink.RuleList(netlink.FAMILY_ALL)
 		if err != nil {
-			return err
+			return E.Cause(err, "list rules")
 		}
 		for _, rule := range ruleList {
 			ruleStart := t.options.IPRoute2RuleIndex
 			ruleEnd := ruleStart + 10
-			if rule.Priority >= ruleStart && rule.Priority <= ruleEnd || (t.options.AutoRedirectMarkMode && rule.Priority == t.options.IPRoute2AutoRedirectFallbackRuleIndex) {
+			fallbackRule := t.options.AutoRedirectMarkMode && rule.Priority == t.options.IPRoute2AutoRedirectFallbackRuleIndex &&
+				rule.Invert && rule.Table == t.options.IPRoute2TableIndex
+			if rule.Priority >= ruleStart && rule.Priority <= ruleEnd || fallbackRule {
 				ruleToDel := netlink.NewRule()
 				ruleToDel.Family = rule.Family
 				ruleToDel.Priority = rule.Priority
+				if fallbackRule {
+					ruleToDel.Table = rule.Table
+				}
 				err = netlink.RuleDel(ruleToDel)
 				if err != nil {
 					return E.Cause(err, "unset rule ", rule.Priority, " for ", rule.Family)
@@ -1070,37 +1188,38 @@ func (t *NativeTun) routeUpdate(_ *control.Interface, flags int) {
 	}
 }
 
-func (t *NativeTun) setSearchDomainForSystemdResolved() {
-	if t.options.EXP_DisableDNSHijack {
+func (t *NativeTun) setSearchDomainForSystemdResolved() error {
+	ctlPath, err := exec.LookPath("resolvectl")
+	if err != nil {
+		return nil
+	}
+	dnsAddress, err := t.options.DNSServerAddress()
+	if err != nil {
+		return err
+	}
+	go func() {
+		_ = shell.Exec(ctlPath, "dnsovertls", t.options.Name, "no").Run()
+		_ = shell.Exec(ctlPath, "domain", t.options.Name, "~.").Run()
+		_ = shell.Exec(ctlPath, "default-route", t.options.Name, "true").Run()
+		_ = shell.Exec(ctlPath, append([]string{"dns", t.options.Name}, common.Map(dnsAddress, netip.Addr.String)...)...).Run()
+	}()
+	return nil
+}
+
+func (t *NativeTun) FlushDNSCache() {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration || t.options.DNSModeOrDefault() == DNSModeDisabled || t.options.NetNs != "" {
 		return
 	}
 	ctlPath, err := exec.LookPath("resolvectl")
 	if err != nil {
 		return
 	}
-	dnsServer := t.options.DNSServers
-	if len(dnsServer) == 0 {
-		if len(t.options.Inet4Address) > 0 && HasNextAddress(t.options.Inet4Address[0], 1) {
-			dnsServer = append(dnsServer, t.options.Inet4Address[0].Addr().Next())
-		}
-		if len(t.options.Inet6Address) > 0 && HasNextAddress(t.options.Inet6Address[0], 1) {
-			dnsServer = append(dnsServer, t.options.Inet6Address[0].Addr().Next())
-		}
-	}
-	if len(dnsServer) == 0 {
-		return
-	}
-	go func() {
-		_ = shell.Exec(ctlPath, "domain", t.options.Name, "~.").Run()
-		_ = shell.Exec(ctlPath, "default-route", t.options.Name, "true").Run()
-		_ = shell.Exec(ctlPath, append([]string{"dns", t.options.Name}, common.Map(dnsServer, netip.Addr.String)...)...).Run()
-	}()
+	// systemd-resolved flushes the cache of a link only when the link switches its current DNS server
+	// (link_set_dns_server in resolved-link.c), which a network change never causes for the TUN link.
+	go shell.Exec(ctlPath, "flush-caches").Run()
 }
 
 func (t *NativeTun) unsetSearchDomainForSystemdResolved() {
-	if t.options.EXP_DisableDNSHijack {
-		return
-	}
 	ctlPath, err := exec.LookPath("resolvectl")
 	if err != nil {
 		return

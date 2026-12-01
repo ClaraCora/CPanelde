@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"os"
 	"runtime"
@@ -32,16 +31,10 @@ type ServiceOptions struct {
 	ReceiveBPS    uint64
 	XPlusPassword string
 	TLSConfig     aTLS.ServerConfig
+	QUICOptions   qtls.QUICOptions
 	UDPDisabled   bool
 	UDPTimeout    time.Duration
 	Handler       ServerHandler
-
-	// Legacy options
-
-	ConnReceiveWindow   uint64
-	StreamReceiveWindow uint64
-	MaxIncomingStreams  int64
-	DisableMTUDiscovery bool
 }
 
 type ServerHandler interface {
@@ -78,20 +71,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		KeepAlivePeriod:                DefaultKeepAlivePeriod,
 		DisablePathManager:             true,
 	}
-	if options.StreamReceiveWindow != 0 {
-		quicConfig.InitialStreamReceiveWindow = options.StreamReceiveWindow
-		quicConfig.MaxStreamReceiveWindow = options.StreamReceiveWindow
-	}
-	if options.ConnReceiveWindow != 0 {
-		quicConfig.InitialConnectionReceiveWindow = options.ConnReceiveWindow
-		quicConfig.MaxConnectionReceiveWindow = options.ConnReceiveWindow
-	}
-	if options.MaxIncomingStreams > 0 {
-		quicConfig.MaxIncomingStreams = int64(options.MaxIncomingStreams)
-	}
-	if options.DisableMTUDiscovery {
-		quicConfig.DisablePathMTUDiscovery = true
-	}
+	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	if len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{DefaultALPN})
 	}
@@ -126,10 +106,11 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
+	var options qtls.ListenOptions
 	if s.xplusPassword != "" {
-		conn = NewXPlusPacketConn(conn, []byte(s.xplusPassword))
+		options.PacketCodec = NewXPlusCodec([]byte(s.xplusPassword))
 	}
-	listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig)
+	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {
 		return err
 	}
@@ -187,6 +168,7 @@ func (s *serverSession[U]) handleConnection() {
 		s.closeWithError0(ErrorCodeProtocolError, err)
 		return
 	}
+	_ = controlStream.SetDeadline(time.Now().Add(ProtocolTimeout))
 	clientHello, err := ReadClientHello(controlStream)
 	if err != nil {
 		s.closeWithError0(ErrorCodeProtocolError, E.Cause(err, "read client hello"))
@@ -210,8 +192,9 @@ func (s *serverSession[U]) handleConnection() {
 		s.closeWithError(err)
 		return
 	}
+	_ = controlStream.SetDeadline(time.Time{})
 	s.authUser = user
-	s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(uint64(math.Min(float64(s.sendBPS), float64(clientHello.RecvBPS))), s.brutalDebug, s.logger))
+	s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(min(s.sendBPS, clientHello.RecvBPS), s.quicConn.InitialPacketSize(), s.brutalDebug, s.logger))
 	if !s.udpDisabled {
 		go s.loopMessages()
 	}
@@ -240,9 +223,13 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 	if err != nil {
 		return E.New("read TCP request")
 	}
+	destination := M.ParseSocksaddrHostPort(request.Host, request.Port).Unwrap()
+	if len(destination.Fqdn) > 255 {
+		return E.New("fqdn too long")
+	}
 	ctx := auth.ContextWithUser(s.ctx, s.authUser)
 	if !request.UDP {
-		s.handler.NewConnectionEx(ctx, &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddrHostPort(request.Host, request.Port).Unwrap(), nil)
+		s.handler.NewConnectionEx(ctx, &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
 	} else {
 		if s.udpDisabled {
 			return WriteServerResponse(stream, ServerResponse{
@@ -273,7 +260,7 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 			return err
 		}
 		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
-		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddrHostPort(request.Host, request.Port).Unwrap(), nil)
+		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
 		holdBuffer := make([]byte, 1024)
 		for {
 			_, hErr := stream.Read(holdBuffer)
@@ -304,6 +291,13 @@ func (s *serverSession[U]) closeWithError0(errorCode int, err error) {
 		s.logger.Debug(E.Cause(err, "connection failed"))
 	} else {
 		s.logger.Error(E.Cause(err, "connection failed"))
+	}
+	s.udpAccess.Lock()
+	udpConnMap := s.udpConnMap
+	s.udpConnMap = make(map[uint32]*udpPacketConn)
+	s.udpAccess.Unlock()
+	for _, udpConn := range udpConnMap {
+		udpConn.closeWithError(err)
 	}
 	switch errorCode {
 	case ErrorCodeProtocolError:
@@ -370,5 +364,9 @@ func (c *serverConn) RemoteAddr() net.Addr {
 
 func (c *serverConn) Close() error {
 	c.Stream.CancelRead(0)
-	return c.Stream.Close()
+	err := c.Stream.Close()
+	// quic-go's Stream.Close does not unblock a Write blocked on flow control,
+	// but a past write deadline does; buffered data and the FIN are unaffected.
+	c.Stream.SetWriteDeadline(time.Now())
+	return err
 }

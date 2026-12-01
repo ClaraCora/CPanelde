@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -182,7 +183,7 @@ func TestToMemoryUserUsesSS2022UserKey(t *testing.T) {
 		t.Fatalf("account type = %T, want *shadowsocks_2022.MemoryAccount", mu.Account)
 	}
 	want, _ := kernel.SS2022UserKey(nc.Cipher, user.UUID)
-	if account.Key != want {
+	if base64.StdEncoding.EncodeToString(account.Key) != want {
 		t.Fatalf("account key = %q, want %q", account.Key, want)
 	}
 }

@@ -376,6 +376,10 @@ process:
 		err = E.Cause(err, "read padding length")
 		goto returnErr
 	}
+	if int(paddingLen) > buffer.Len() {
+		err = ErrPacketTooShort
+		goto returnErr
+	}
 	buffer.Advance(int(paddingLen))
 
 	destination, err := M.SocksaddrSerializer.ReadAddrPort(buffer)

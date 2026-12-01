@@ -73,6 +73,17 @@ def build(release, output, key, public, expected_source, epoch=0, executable='op
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+\+'+source[:12], version):
         raise ValueError('Release version does not match the source commit')
     metadata = json.loads((release/'release-manifest.json').read_text())
+    if isinstance(metadata, dict) and 'kernels' in metadata:
+        kernels = metadata.pop('kernels')
+        if not isinstance(kernels, dict) or set(kernels) != {'xray', 'sing-box'}:
+            raise ValueError('Unexpected signed kernel metadata')
+        for kernel in kernels.values():
+            if (not isinstance(kernel, dict) or set(kernel) != {'version', 'upstream_commit', 'source_tree'}
+                    or not all(isinstance(value, str) for value in kernel.values())
+                    or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', kernel['version'])
+                    or not all(re.fullmatch(r'[0-9a-f]{40}', kernel[field])
+                               for field in ('upstream_commit', 'source_tree'))):
+                raise ValueError('Unexpected signed kernel metadata')
     if metadata != {'component': 'corade', 'version': version,
                     'source_repository': 'ClaraCora/CPanelde', 'source_commit': source}:
         raise ValueError('Unexpected signed release metadata')

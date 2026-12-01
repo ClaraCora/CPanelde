@@ -81,12 +81,13 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	cfg["routing"] = buildRoutingForUsers(nc, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
 
 	mergeCustomXray(cfg, kcfg)
+	preserveExplicitPrivateDestinations(cfg)
 	return cfg
 }
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)
 // into an Xray outbound object. Xray uses a nested layout where protocol-
-// specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
+// specific fields go inside a "settings" key, and chain proxying uses the dialer proxy socket option.
 func outboundConfigToXray(oc model.OutboundConfig) M {
 	m := M{
 		"protocol": oc.Protocol,
@@ -96,7 +97,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		m["settings"] = oc.Settings
 	}
 	if oc.ProxyTag != "" {
-		m["proxySettings"] = M{"tag": oc.ProxyTag}
+		m["streamSettings"] = M{"sockopt": M{"dialerProxy": oc.ProxyTag}}
 	}
 	return m
 }
@@ -404,7 +405,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"email": userEmail(u.ID),
 		})
 	}
-	base["settings"] = M{"clients": clients}
+	base["settings"] = M{"version": nc.Version, "clients": clients}
 
 	ss := M{
 		"network": "hysteria",
@@ -637,20 +638,8 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 
 func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any, defaultOutboundTags ...string) M {
 	xrayRules := []M{{
-		"type": "field",
-		"ip": []string{
-			"10.0.0.0/8",
-			"100.64.0.0/10",
-			"127.0.0.0/8",
-			"169.254.0.0/16",
-			"172.16.0.0/12",
-			"192.0.0.0/24",
-			"192.168.0.0/16",
-			"198.18.0.0/15",
-			"fc00::/7",
-			"fe80::/10",
-			"::1/128",
-		},
+		"type":        "field",
+		"ip":          privateRouteRanges,
 		"outboundTag": "block",
 	}}
 

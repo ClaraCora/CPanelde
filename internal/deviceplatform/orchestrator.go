@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -432,7 +433,7 @@ func (o *Orchestrator) broadcast(change controlplane.StatusChange) {
 
 func (o *Orchestrator) sendHeartbeat(ctx context.Context) {
 	metrics := monitor.Collect()
-	capabilities := map[string]any{"machine_mode": true, "dynamic_nodes": true, "protocol_version": o.client.ProtocolVersion()}
+	capabilities := map[string]any{"machine_mode": true, "dynamic_nodes": true, "upgrade_redelivery": true, "protocol_version": o.client.ProtocolVersion()}
 	if state, err := loadUpgradeState(o.upgradeStatePath); err == nil {
 		capabilities["pending_upgrade_task"] = state.TaskID
 	}
@@ -460,6 +461,9 @@ func (o *Orchestrator) handleCommands(ctx context.Context, commands []platformcl
 		case "agent.upgrade":
 			if strings.TrimSpace(command.ID) == "" {
 				nlog.Core().Error("Agent upgrade command has no task id")
+				continue
+			}
+			if o.upgradeAlreadyReceived(ctx, command.ID) {
 				continue
 			}
 			// ACK is sent before scheduling because scheduling is detached and may
@@ -494,6 +498,40 @@ func (o *Orchestrator) handleCommands(ctx context.Context, commands []platformcl
 	}
 }
 
+// Heartbeat responses are consumed serially. A persisted active task, or the
+// receipt for the last task already accepted by the Hub, survives an Agent restart.
+func (o *Orchestrator) upgradeAlreadyReceived(ctx context.Context, task string) bool {
+	state, err := loadUpgradeState(o.upgradeStatePath)
+	if err == nil {
+		if state.TaskID != task {
+			_ = o.sendUpgradeResult(ctx, task, "failed", o.version, "another Agent upgrade is still pending")
+			return true
+		}
+		o.reportPendingUpgrade(ctx)
+		return true
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		nlog.Core().Warn("cannot verify existing Agent upgrade state", "error", err)
+		return true
+	}
+	last, err := loadUpgradeState(o.upgradeStatePath + ".reported")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		nlog.Core().Warn("cannot verify prior Agent upgrade receipt", "error", err)
+		return true
+	}
+	return err == nil && last.TaskID == task
+}
+
+func (o *Orchestrator) finishUpgradeReport() {
+	// Keep the terminal delivery receipt while freeing the active task slot.
+	if err := os.Rename(o.upgradeStatePath, o.upgradeStatePath+".reported"); err != nil {
+		nlog.Core().Warn("retain Agent upgrade receipt", "error", err)
+		return
+	}
+	_ = os.Remove(upgradeResultPath(o.upgradeStatePath))
+	_ = os.Remove(upgradeErrorPath(upgradeResultPath(o.upgradeStatePath)))
+}
+
 func (o *Orchestrator) persistUpgradeState(taskID, targetVersion, status, message string) error {
 	return saveUpgradeState(o.upgradeStatePath, upgradeState{TaskID: taskID, TargetVersion: targetVersion, Status: status, Error: message})
 }
@@ -504,7 +542,15 @@ func (o *Orchestrator) sendUpgradeResult(ctx context.Context, taskID, status, ve
 	}
 	resultCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	return o.client.SendUpgradeResult(resultCtx, taskID, status, version, message)
+	err := o.client.SendUpgradeResult(resultCtx, taskID, status, version, message)
+	var response *platformclient.APIError
+	if status != "acknowledged" && errors.As(err, &response) && response.Status == http.StatusNotFound &&
+		(response.Code == "RESOURCE_NOT_FOUND" || response.Code == "bcz") {
+		// A manual retry may have replaced this task. A terminal result for
+		// that superseded ID can no longer be recorded in the command slot.
+		return nil
+	}
+	return err
 }
 
 func (o *Orchestrator) failUpgrade(ctx context.Context, taskID, message string) {
@@ -517,7 +563,9 @@ func (o *Orchestrator) failUpgrade(ctx context.Context, taskID, message string) 
 		nlog.Core().Warn("report Agent upgrade failure", "task_id", taskID, "error", err)
 		return
 	}
-	_ = os.Remove(o.upgradeStatePath)
+	if state, err := loadUpgradeState(o.upgradeStatePath); err == nil && state.TaskID == taskID {
+		o.finishUpgradeReport()
+	}
 }
 
 func classifyUpgradeResult(state upgradeState, result upgradeResult, currentVersion string) (string, string) {
@@ -550,9 +598,7 @@ func (o *Orchestrator) reportPendingUpgrade(ctx context.Context) {
 			nlog.Core().Warn("report Agent upgrade result", "task_id", state.TaskID, "status", status, "error", err)
 			return
 		}
-		_ = os.Remove(upgradeResultPath(o.upgradeStatePath))
-		_ = os.Remove(upgradeErrorPath(upgradeResultPath(o.upgradeStatePath)))
-		_ = os.Remove(o.upgradeStatePath)
+		o.finishUpgradeReport()
 		return
 	}
 	// A result file that exists but cannot be parsed is terminal as well. Do
@@ -564,9 +610,7 @@ func (o *Orchestrator) reportPendingUpgrade(ctx context.Context) {
 			nlog.Core().Warn("report unreadable Agent upgrade result", "task_id", state.TaskID, "error", err)
 			return
 		}
-		_ = os.Remove(upgradeResultPath(o.upgradeStatePath))
-		_ = os.Remove(upgradeErrorPath(upgradeResultPath(o.upgradeStatePath)))
-		_ = os.Remove(o.upgradeStatePath)
+		o.finishUpgradeReport()
 		return
 	}
 	if state.Status == "failed" {
@@ -574,7 +618,7 @@ func (o *Orchestrator) reportPendingUpgrade(ctx context.Context) {
 			nlog.Core().Warn("retry Agent upgrade failure", "task_id", state.TaskID, "error", err)
 			return
 		}
-		_ = os.Remove(o.upgradeStatePath)
+		o.finishUpgradeReport()
 		return
 	}
 	if state.Status == "acknowledged" {
@@ -597,7 +641,7 @@ func (o *Orchestrator) reportPendingUpgrade(ctx context.Context) {
 				nlog.Core().Warn("report timed out Agent upgrade", "task_id", state.TaskID, "error", err)
 				return
 			}
-			_ = os.Remove(o.upgradeStatePath)
+			o.finishUpgradeReport()
 			return
 		}
 		if err := o.sendUpgradeResult(ctx, state.TaskID, "acknowledged", "", ""); err != nil {

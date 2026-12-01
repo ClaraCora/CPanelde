@@ -173,3 +173,10 @@ condition = "AND"
 regexTarget = "line"
 paths = ['''^third_party/xray\-core/transport/internet/finalmask/salamander/salamander\.go$''']
 regexes = ['''^\s*smKeyLen\ \ \ \ =\ blake2b\.Size256\s*$''']
+
+[[allowlists]]
+description = "Upstream xdrive test ECH key for public.example"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^third_party/xray-core/transport/internet/xdrive/client_test\.go$''']
+regexes = ['''^\s*testECHServerKeys\ =\ "ACD2AjC5yuBQ3430geNDLdIRndloCry/DBb9ZeYp0TmeowBB/g0APQAAIAAgc4hPORS8ScksWQD0R7PAgwm7s9Ye\+iPaS4XLQv5IEnAABAABAAEADnB1YmxpYy5leGFtcGxlAAA="\s*$''']

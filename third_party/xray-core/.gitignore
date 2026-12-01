@@ -67,6 +67,6 @@ ehthumbs.db
 *.bak
 *.tmp
 
-# Retain upstream source/fixtures in this complete, locally patched module.
+# Retain upstream source and fixtures in this vendored module.
 !/common/buf/data/test_MultiBufferReadAllToByte.dat
 !/main/distro/debug/debug.go

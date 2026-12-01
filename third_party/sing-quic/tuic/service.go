@@ -30,6 +30,7 @@ type ServiceOptions struct {
 	Context           context.Context
 	Logger            logger.Logger
 	TLSConfig         aTLS.ServerConfig
+	QUICOptions       qtls.QUICOptions
 	CongestionControl string
 	AuthTimeout       time.Duration
 	ZeroRTTHandshake  bool
@@ -79,6 +80,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		MaxIncomingUniStreams:   1 << 60,
 		DisablePathManager:      true,
 	}
+	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	switch options.CongestionControl {
 	case "":
 		options.CongestionControl = "cubic"
@@ -241,11 +243,6 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 	command := buffer.Byte(1)
 	switch command {
 	case CommandAuthenticate:
-		select {
-		case <-s.authDone:
-			return E.New("authentication: multiple authentication requests")
-		default:
-		}
 		if buffer.Len() < AuthenticateLen {
 			_, err = buffer.ReadFullFrom(stream, AuthenticateLen-buffer.Len())
 			if err != nil {
@@ -279,7 +276,7 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		message := allocMessage()
 		err = readUDPMessage(message, io.MultiReader(bytes.NewReader(buffer.From(2)), stream))
 		if err != nil {
-			message.release()
+			message.releaseMessage()
 			return err
 		}
 		s.handleUDPMessage(message, true)
@@ -414,6 +411,13 @@ func (s *serverSession[U]) closeWithError(err error) {
 	} else {
 		s.logger.Error(E.Cause(err, "connection failed"))
 	}
+	s.udpAccess.Lock()
+	udpConnMap := s.udpConnMap
+	s.udpConnMap = make(map[uint16]*udpPacketConn)
+	s.udpAccess.Unlock()
+	for _, udpConn := range udpConnMap {
+		udpConn.closeWithError(err)
+	}
 	_ = s.quicConn.CloseWithError(0, "")
 }
 
@@ -442,5 +446,9 @@ func (c *serverConn) RemoteAddr() net.Addr {
 
 func (c *serverConn) Close() error {
 	c.Stream.CancelRead(0)
-	return c.Stream.Close()
+	err := c.Stream.Close()
+	// quic-go's Stream.Close does not unblock a Write blocked on flow control,
+	// but a past write deadline does; buffered data and the FIN are unaffected.
+	c.Stream.SetWriteDeadline(time.Now())
+	return err
 }

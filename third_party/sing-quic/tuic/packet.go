@@ -38,7 +38,7 @@ func allocMessage() *udpMessage {
 func releaseMessages(messages []*udpMessage) {
 	for _, message := range messages {
 		if message != nil {
-			message.release()
+			message.releaseMessage()
 		}
 	}
 }
@@ -123,7 +123,7 @@ var (
 
 type udpPacketConn struct {
 	ctx             context.Context
-	cancel          common.ContextCancelCauseFunc
+	cancel          context.CancelCauseFunc
 	sessionID       uint16
 	quicConn        *quic.Conn
 	data            chan *udpMessage
@@ -139,7 +139,7 @@ type udpPacketConn struct {
 }
 
 func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, udpStream bool, isServer bool, onDestroy func()) *udpPacketConn {
-	ctx, cancel := common.ContextWithCancelCause(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	return &udpPacketConn{
 		ctx:          ctx,
 		cancel:       cancel,
@@ -172,7 +172,7 @@ func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	select {
 	case pkt := <-c.data:
 		n = copy(p, pkt.data.Bytes())
-		if pkt.destination.IsFqdn() {
+		if pkt.destination.IsDomain() {
 			addr = pkt.destination
 		} else {
 			addr = pkt.destination.UDPAddr()
@@ -199,6 +199,9 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	if !destination.IsValid() {
 		return E.New("invalid destination address")
 	}
+	if !destination.IsIP() && len(destination.Fqdn) > 255 {
+		return E.New("fqdn too long")
+	}
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
@@ -210,7 +213,7 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	}
 	defer message.releaseMessage()
 	var err error
-	if !c.udpStream && buffer.Len() > c.udpMTU-message.headerSize() {
+	if !c.udpStream && c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {
 		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
 	} else {
 		err = c.writePacket(message)
@@ -219,7 +222,7 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 		return nil
 	}
 	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) {
+	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize)-3 <= message.headerSize() {
 		return err
 	}
 	c.udpMTU = int(tooLargeErr.MaxDatagramPayloadSize) - 3
@@ -239,6 +242,9 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if !destination.IsValid() {
 		return 0, E.New("invalid destination address")
 	}
+	if !destination.IsIP() && len(destination.Fqdn) > 255 {
+		return 0, E.New("fqdn too long")
+	}
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
@@ -248,7 +254,8 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		destination:   destination,
 		data:          buf.As(p),
 	}
-	if !c.udpStream && len(p) > c.udpMTU-message.headerSize() {
+	defer message.releaseMessage()
+	if !c.udpStream && c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {
 		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
 		if err == nil {
 			return len(p), nil
@@ -260,7 +267,7 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		return len(p), nil
 	}
 	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) {
+	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize)-3 <= message.headerSize() {
 		return
 	}
 	c.udpMTU = int(tooLargeErr.MaxDatagramPayloadSize) - 3
@@ -276,6 +283,7 @@ func (c *udpPacketConn) inputPacket(message *udpMessage) {
 		select {
 		case c.data <- message:
 		default:
+			message.releaseMessage()
 		}
 	} else {
 		newMessage := c.defragger.feed(message)
@@ -283,6 +291,7 @@ func (c *udpPacketConn) inputPacket(message *udpMessage) {
 			select {
 			case c.data <- newMessage:
 			default:
+				newMessage.releaseMessage()
 			}
 		}
 	}
@@ -312,10 +321,14 @@ func (c *udpPacketConn) writePacket(message *udpMessage) error {
 		if err != nil {
 			return err
 		}
+		stopWatch := context.AfterFunc(c.ctx, func() {
+			_ = stream.SetWriteDeadline(time.Now())
+		})
 		buffer := message.pack()
 		_, err = stream.Write(buffer.Bytes())
 		buffer.Release()
 		stream.Close()
+		stopWatch()
 		if err != nil {
 			return err
 		}
@@ -392,6 +405,7 @@ func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
 		return m
 	}
 	if m.fragmentID >= m.fragmentTotal {
+		m.releaseMessage()
 		return nil
 	}
 	item, _ := d.packetMap.LoadOrStore(m.packetID, newPacketItem)
@@ -405,6 +419,7 @@ func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
 		return nil
 	}
 	if item.messages[m.fragmentID] != nil {
+		m.releaseMessage()
 		return nil
 	}
 	item.messages[m.fragmentID] = m
@@ -414,12 +429,12 @@ func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
 	}
 	newMessage := allocMessage()
 	*newMessage = *item.messages[0]
-	var dataLength uint16
+	var dataLength int
 	for _, message := range item.messages {
-		dataLength += uint16(message.data.Len())
+		dataLength += message.data.Len()
 	}
 	if dataLength > 0 {
-		newMessage.data = buf.NewSize(int(dataLength))
+		newMessage.data = buf.NewSize(dataLength)
 		for _, message := range item.messages {
 			common.Must1(newMessage.data.Write(message.data.Bytes()))
 			message.releaseMessage()

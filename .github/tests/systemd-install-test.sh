@@ -27,7 +27,7 @@ EOF
 cat >/tmp/corade-good <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-v" ]; then
-  echo test-systemd
+  echo v2.0.0
   exit 0
 fi
 exit 0
@@ -48,7 +48,7 @@ grep -q 'EnvironmentFile=/etc/corade/agent.env' /etc/systemd/system/corade.servi
 grep -q '^enable corade.service$' /tmp/systemctl.commands
 grep -q '^restart corade.service$' /tmp/systemctl.commands
 test ! -e "$lock"
-test "$(cat /tmp/corade-active)" = test-systemd
+test "$(cat /tmp/corade-active)" = v2.0.0
 
 # Keep administrator customizations and enrollment state across both outcomes.
 unit=/etc/systemd/system/corade.service
@@ -58,11 +58,11 @@ printf '\n# Local enrollment environment\n' >>/etc/corade/agent.env
 printf '\n# Local unit\n' >>"$unit"
 printf '[Service]\nRestartSec=10\n' >"$unit.d/local.conf"
 sha256sum /etc/corade/config.yml /etc/corade/agent.env "$unit" "$unit.d/local.conf" >/tmp/corade-files.sha256
-sed 's/test-systemd/test-systemd-v2/' /tmp/corade-good >/tmp/corade-update
+sed 's/v2.0.0/v2.0.1/' /tmp/corade-good >/tmp/corade-update
 cat >/tmp/corade-bad <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-v" ]; then
-  echo test-bad
+  echo v2.0.2
   exit 0
 fi
 exit 1
@@ -85,19 +85,26 @@ rmdir "$lock"
 
 /bin/sh /src/install.sh upgrade --binary /tmp/corade-update
 cmp /tmp/corade-update /usr/local/bin/corade
-test "$(cat /tmp/corade-active)" = test-systemd-v2
+test "$(cat /tmp/corade-active)" = v2.0.1
 test ! -e "$lock"
 sha256sum -c /tmp/corade-files.sha256
 
 : >/tmp/corade-restarts
+if /bin/sh /src/install.sh upgrade --binary /tmp/corade-good; then
+  echo "implicit downgrade unexpectedly succeeded" >&2
+  exit 1
+fi
+test ! -s /tmp/corade-restarts
+cmp /tmp/corade-update /usr/local/bin/corade
+
 if /bin/sh /src/install.sh upgrade --binary /tmp/corade-bad; then
   echo "upgrade unexpectedly succeeded after a failed systemctl restart" >&2
   exit 1
 fi
-printf 'test-bad\ntest-systemd-v2\n' >/tmp/corade-expected-restarts
+printf 'v2.0.2\nv2.0.1\n' >/tmp/corade-expected-restarts
 cmp /tmp/corade-expected-restarts /tmp/corade-restarts
 systemctl is-active --quiet corade.service
-test "$(cat /tmp/corade-active)" = test-systemd-v2
+test "$(cat /tmp/corade-active)" = v2.0.1
 cmp /tmp/corade-update /usr/local/bin/corade
 sha256sum -c /tmp/corade-files.sha256
 test ! -e "$lock"

@@ -2,20 +2,26 @@ package tun
 
 import (
 	"context"
+	"math"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 
 	"github.com/sagernet/nftables"
+	"github.com/sagernet/nftables/binaryutil"
+	"github.com/sagernet/nftables/expr"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/x/list"
 
 	"go4.org/netipx"
+	"golang.org/x/sys/unix"
 )
 
 type autoRedirect struct {
@@ -25,6 +31,7 @@ type autoRedirect struct {
 	logger                  logger.Logger
 	tableName               string
 	networkMonitor          NetworkUpdateMonitor
+	ownedNetworkMonitor     bool
 	networkListener         *list.Element[NetworkUpdateCallback]
 	interfaceFinder         control.InterfaceFinder
 	localAddresses          []netip.Prefix
@@ -42,12 +49,21 @@ type autoRedirect struct {
 	routeExcludeAddressSet  *[]*netipx.IPSet
 	nfqueueHandler          *nfqueueHandler
 	nfqueueEnabled          bool
+	preroutingReject        bool
+	fibAddrType             bool
 	redirectRouteTableIndex int
-	redirectInterfaces      []control.Interface
+	redirectRouteAccess     sync.Mutex
+	redirectRoutesActive    bool
+	dockerFirewallMonitor   *nftables.Monitor
+	dockerFirewallDone      chan struct{}
+	forwardingRestore       []sysctlState
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
-	return &autoRedirect{
+	if options.TunOptions.AutoRedirectInputMark == 0 {
+		options.TunOptions.AutoRedirectInputMark = DefaultAutoRedirectInputMark
+	}
+	r := &autoRedirect{
 		tunOptions:             options.TunOptions,
 		ctx:                    options.Context,
 		handler:                options.Handler,
@@ -59,7 +75,32 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		customRedirectPortFunc: options.CustomRedirectPort,
 		routeAddressSet:        options.RouteAddressSet,
 		routeExcludeAddressSet: options.RouteExcludeAddressSet,
-	}, nil
+	}
+	if options.TunOptions.NetNs != "" {
+		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
+	}
+	return r, nil
+}
+
+func findAndroidSuPath() (string, error) {
+	searchPaths := common.Uniq(common.FilterNotDefault(append(
+		strings.Split(os.Getenv("PATH"), ":"),
+		"/system/bin",
+		"/system/xbin",
+		"/product/bin",
+		"/odm/bin",
+		"/vendor/bin",
+		"/vendor/xbin",
+		"/apex/com.android.runtime/bin",
+		"/sbin",
+	)))
+	for _, searchPath := range searchPaths {
+		suPath, err := exec.LookPath(filepath.Join(searchPath, "su"))
+		if err == nil {
+			return suPath, nil
+		}
+	}
+	return "", E.New("su not found in ", strings.Join(searchPaths, ":"))
 }
 
 func (r *autoRedirect) Start() error {
@@ -70,23 +111,17 @@ func (r *autoRedirect) Start() error {
 		userId := os.Getuid()
 		if userId != 0 {
 			r.androidSu = true
-			for _, suPath := range []string{
-				"su",
-				"/product/bin/su",
-				"/system/bin/su",
-			} {
-				r.suPath, err = exec.LookPath(suPath)
-				if err == nil {
-					break
-				}
-			}
+			r.suPath, err = findAndroidSuPath()
 			if err != nil {
-				return E.Extend(E.Cause(err, "root permission is required for auto redirect"), os.Getenv("PATH"))
+				return E.Cause(err, "root permission is required for auto redirect")
 			}
 		}
 	} else {
+		if r.tunOptions.NetNs != "" && !r.useNFTables {
+			return E.New("auto_redirect in network namespace requires nftables")
+		}
 		if r.useNFTables {
-			err = r.initializeNFTables()
+			err = runInNetworkNamespace(r.tunOptions.NetNs, r.initializeNFTables)
 			if err != nil {
 				return E.Cause(err, "missing nftables support")
 			}
@@ -128,63 +163,109 @@ func (r *autoRedirect) Start() error {
 			listenAddr = netip.IPv4Unspecified()
 		}
 		server := newRedirectServer(r.ctx, r.handler, r.logger, listenAddr)
-		err = server.Start()
+		if r.useNFTables && r.enableIPv6 && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+			server.packetHandler = r.handler
+		}
+		err = runInNetworkNamespace(r.tunOptions.NetNs, server.Start)
 		if err != nil {
 			return E.Cause(err, "start redirect server")
 		}
 		r.redirectServer = server
 	}
 	if r.useNFTables {
-		var handler *nfqueueHandler
-		handler, err = newNFQueueHandler(nfqueueOptions{
-			Context:    r.ctx,
-			Handler:    r.handler,
-			Logger:     r.logger,
-			Queue:      r.effectiveNFQueue(),
-			OutputMark: r.effectiveOutputMark(),
-			ResetMark:  r.effectiveResetMark(),
+		if r.handler != nil {
+			var handler *nfqueueHandler
+			err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+				return r.nftablesProbe(nftables.ChainTypeFilter, &expr.Queue{Num: r.effectiveNFQueue(), Flag: expr.QueueFlagBypass})
+			})
+			if err != nil {
+				r.logger.Warn("nfqueue not available, pre-match disabled (missing nft_queue kernel module?): ", err)
+			} else if handler, err = newNFQueueHandler(nfqueueOptions{
+				Context:    r.ctx,
+				Handler:    r.handler,
+				Logger:     r.logger,
+				Queue:      r.effectiveNFQueue(),
+				InputMark:  r.tunOptions.AutoRedirectInputMark,
+				OutputMark: r.effectiveOutputMark(),
+				ResetMark:  r.effectiveResetMark(),
+				MarkMask:   r.packetMarkMask,
+			}); err != nil {
+				r.logger.Warn("nfqueue not available, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
+			} else if err = runInNetworkNamespace(r.tunOptions.NetNs, handler.Start); err != nil {
+				r.logger.Warn("nfqueue start failed, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
+			} else {
+				r.nfqueueHandler = handler
+				r.nfqueueEnabled = true
+			}
+		}
+		if r.tunOptions.NetNs != "" {
+			var monitor NetworkUpdateMonitor
+			monitor, err = NewNetworkUpdateMonitor(r.logger)
+			if err != nil {
+				return E.Cause(err, "create netns network monitor")
+			}
+			err = runInNetworkNamespace(r.tunOptions.NetNs, monitor.Start)
+			if err != nil {
+				return E.Cause(err, "start netns network monitor")
+			}
+			r.networkMonitor = monitor
+			r.ownedNetworkMonitor = true
+		}
+		err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			r.cleanupNFTables()
+			setupErr := r.setupNFTables()
+			if setupErr != nil {
+				return E.Cause(setupErr, "setup nftables")
+			}
+			if r.tunOptions.AutoRedirectMarkMode {
+				setupErr = r.setupRedirectRoutes()
+				if setupErr != nil {
+					r.cleanupNFTables()
+					return E.Cause(setupErr, "setup redirect routes")
+				}
+			}
+			r.enableForwarding()
+			return nil
 		})
 		if err != nil {
-			r.logger.Warn("nfqueue not available, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
-		} else if err = handler.Start(); err != nil {
-			r.logger.Warn("nfqueue start failed, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
-		} else {
-			r.nfqueueHandler = handler
-			r.nfqueueEnabled = true
-		}
-		r.cleanupNFTables()
-		err = r.setupNFTables()
-		if err == nil && r.tunOptions.AutoRedirectMarkMode {
-			err = r.setupRedirectRoutes()
-			if err != nil {
-				r.cleanupNFTables()
-			}
+			return err
 		}
 	} else {
 		r.cleanupIPTables()
 		err = r.setupIPTables()
+		if err != nil {
+			return E.Cause(err, "setup iptables")
+		}
+		r.enableForwarding()
 	}
-	return err
+	return nil
 }
 
 func (r *autoRedirect) Close() error {
+	err := common.Close(common.PtrOrNil(r.redirectServer))
 	if r.nfqueueHandler != nil {
 		r.nfqueueHandler.Close()
 	}
 	if r.useNFTables {
-		r.cleanupRedirectRoutes()
-		r.cleanupNFTables()
+		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			r.restoreForwarding()
+			r.cleanupNFTables()
+			r.cleanupRedirectRoutes()
+			return nil
+		})
+		if r.ownedNetworkMonitor {
+			_ = r.networkMonitor.Close()
+		}
 	} else {
+		r.restoreForwarding()
 		r.cleanupIPTables()
 	}
-	return common.Close(
-		common.PtrOrNil(r.redirectServer),
-	)
+	return err
 }
 
 func (r *autoRedirect) UpdateRouteAddressSet() {
 	if r.useNFTables {
-		err := r.nftablesUpdateRouteAddressSet()
+		err := runInNetworkNamespace(r.tunOptions.NetNs, r.nftablesUpdateRouteAddressSet)
 		if err != nil {
 			r.logger.Error("update route address set: ", err)
 		}
@@ -201,6 +282,25 @@ func (r *autoRedirect) initializeNFTables() error {
 	if err != nil {
 		return err
 	}
+	err = r.nftablesProbe(nftables.ChainTypeNAT)
+	if err != nil {
+		return E.Cause(err, "create inet nat chain (Linux 5.2 or later is required)")
+	}
+	err = r.nftablesProbe(nftables.ChainTypeFilter, &expr.Reject{Type: unix.NFT_REJECT_TCP_RST})
+	if err != nil {
+		r.logger.Debug("reject in prerouting is not supported (Linux 5.9 or later is required), reject in input and forward instead: ", err)
+	} else {
+		r.preroutingReject = true
+	}
+	err = r.nftablesProbe(nftables.ChainTypeFilter,
+		&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
+	)
+	if err != nil {
+		r.logger.Warn("fib expression not available, local addresses are excluded by address sets only (missing nft_fib_inet kernel module?): ", err)
+	} else {
+		r.fibAddrType = true
+	}
 	r.useNFTables = true
 	return nil
 }
@@ -209,7 +309,7 @@ func (r *autoRedirect) redirectPort() uint16 {
 	if r.customRedirectPort > 0 {
 		return uint16(r.customRedirectPort)
 	}
-	return M.AddrPortFromNet(r.redirectServer.listener.Addr()).Port()
+	return r.redirectServer.Port()
 }
 
 func (r *autoRedirect) effectiveOutputMark() uint32 {
@@ -226,6 +326,28 @@ func (r *autoRedirect) effectiveResetMark() uint32 {
 	return DefaultAutoRedirectResetMark
 }
 
+func (r *autoRedirect) effectiveMarkMask() uint32 {
+	return r.tunOptions.AutoRedirectInputMark | r.effectiveOutputMark() | r.effectiveResetMark()
+}
+
+func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
+	if mark == r.tunOptions.AutoRedirectInputMark || mark == r.effectiveResetMark() {
+		return math.MaxUint32
+	}
+	return r.effectiveMarkMask()
+}
+
+func (r *autoRedirect) tunFlowMark() uint32 {
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.effectiveOutputMark()
+	for _, mark := range []uint32{r.effectiveMarkMask(), r.effectiveResetMark()} {
+		if mark != inputMark && mark != outputMark {
+			return mark
+		}
+	}
+	return inputMark
+}
+
 func (r *autoRedirect) effectiveNFQueue() uint16 {
 	if r.tunOptions.AutoRedirectNFQueue != 0 {
 		return r.tunOptions.AutoRedirectNFQueue
@@ -235,4 +357,91 @@ func (r *autoRedirect) effectiveNFQueue() uint16 {
 
 func (r *autoRedirect) shouldSkipOutputChain() bool {
 	return len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
+}
+
+type sysctlState struct {
+	path  string
+	value string
+}
+
+func (r *autoRedirect) enableForwarding() {
+	if runtime.GOOS == "android" {
+		return
+	}
+	enable := func(path string, prepare func() []sysctlState) {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read ", path))
+			return
+		}
+		value := strings.TrimSpace(string(content))
+		if value == "1" {
+			return
+		}
+		var prepared []sysctlState
+		if prepare != nil {
+			prepared = prepare()
+		}
+		err = os.WriteFile(path, []byte("1"), 0o644)
+		if err != nil {
+			r.logger.Warn(E.Cause(err, "enable ", path))
+			restoreSysctl(prepared)
+			return
+		}
+		r.forwardingRestore = append(r.forwardingRestore, sysctlState{path: path, value: value})
+		r.forwardingRestore = append(r.forwardingRestore, prepared...)
+	}
+	if r.enableIPv4 {
+		enable("/proc/sys/net/ipv4/ip_forward", nil)
+	}
+	if r.enableIPv6 {
+		enable("/proc/sys/net/ipv6/conf/all/forwarding", r.overruleAcceptRA)
+	}
+}
+
+// Writing conf/all/forwarding=1 purges RA-learned default routes on every
+// interface whose accept_ra is not 2 (rt6_purge_dflt_routers) and copies
+// forwarding=1 to conf/default and every existing interface
+// (addrconf_fixup_forwarding), after which ipv6_accept_ra() requires
+// accept_ra=2; raise interfaces left at the host default of 1 beforehand so
+// SLAAC default routes survive.
+func (r *autoRedirect) overruleAcceptRA() []sysctlState {
+	entries, err := os.ReadDir("/proc/sys/net/ipv6/conf")
+	if err != nil {
+		r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv6/conf"))
+		return nil
+	}
+	var restore []sysctlState
+	for _, entry := range entries {
+		if entry.Name() == "all" {
+			continue
+		}
+		path := "/proc/sys/net/ipv6/conf/" + entry.Name() + "/accept_ra"
+		content, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		value := strings.TrimSpace(string(content))
+		if value != "1" {
+			continue
+		}
+		err = os.WriteFile(path, []byte("2"), 0o644)
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "overrule ", path))
+			continue
+		}
+		restore = append(restore, sysctlState{path: path, value: value})
+	}
+	return restore
+}
+
+func (r *autoRedirect) restoreForwarding() {
+	restoreSysctl(r.forwardingRestore)
+	r.forwardingRestore = nil
+}
+
+func restoreSysctl(states []sysctlState) {
+	for _, state := range states {
+		_ = os.WriteFile(state.path, []byte(state.value), 0o644)
+	}
 }
