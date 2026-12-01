@@ -166,19 +166,43 @@ CORADE_RELEASE_PUBLIC_KEY
 
 download_release_file() {
   attempts_left=3
+  redirects=8
+  [ "${panel_cache_download:-0}" != 1 ] || redirects=0
   while [ "$attempts_left" -gt 0 ]; do
     download_timeout=120
     if [ -n "${CORADE_DOWNLOAD_DEADLINE:-}" ]; then
       case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) return 1 ;; esac
       remaining=$((CORADE_DOWNLOAD_DEADLINE - $(date +%s)))
-      [ "$remaining" -gt 0 ] || return 124
-      [ "$remaining" -ge 120 ] || download_timeout=$remaining
+      [ "$remaining" -gt 0 ] || return 75
+      if [ "${panel_cache_download:-0}" = 1 ] && [ "${1##*/}" = corade-offline-linux.tar.gz ]; then
+        download_timeout=$remaining
+      elif [ "$remaining" -lt "$download_timeout" ]; then
+        download_timeout=$remaining
+      fi
     fi
-    curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --connect-timeout 10 --max-time "$download_timeout" --max-filesize "${3:-536870912}" "$1" -o "$2" && return 0
-    attempts_left=$((attempts_left - 1))
-    [ "$attempts_left" -le 0 ] || sleep 1
+    if http_status=$(curl -q --globoff --proto '=https' --proto-redir '=https' --fail --location --max-redirs "$redirects" --silent --show-error \
+        --connect-timeout 10 --max-time "$download_timeout" --max-filesize "${3:-536870912}" \
+        --write-out '%{http_code}' --output "$2" "$1"); then
+      [ "$http_status" = 200 ] || return 1
+      return 0
+    else
+      curl_status=$?
+    fi
+    case "$curl_status" in
+      5|6|7|16|18|28|35|52|55|56|92) ;;
+      22) case "$http_status" in 403|404|408|429|5??) ;; *) return 1 ;; esac ;;
+      *) return 1 ;;
+    esac
+    # The panel returns 503 while an authorized batch is warming its cache.
+    if [ "${panel_cache_download:-0}" = 1 ] && [ "$http_status" = 503 ]; then
+      [ "$((CORADE_DOWNLOAD_DEADLINE - $(date +%s)))" -gt 3 ] || return 75
+      sleep 3
+    else
+      attempts_left=$((attempts_left - 1))
+      [ "$attempts_left" -le 0 ] || sleep 1
+    fi
   done
-  return 1
+  return 75
 }
 
 verify_download() {
@@ -197,8 +221,8 @@ load_signed_manifest() {
   requested_version="$3"
   MANIFEST_BASE_URL=""
   ensure_release_public_key || return 1
-  download_release_file "${manifest_url}/release-manifest.sha256" "${TMP_DIR}/release-manifest.sha256" 65536 || return 1
-  download_release_file "${manifest_url}/release-manifest.sha256.sig" "${TMP_DIR}/release-manifest.sha256.sig" 64 || return 1
+  download_release_file "${manifest_url}/release-manifest.sha256" "${TMP_DIR}/release-manifest.sha256" 65536 || return $?
+  download_release_file "${manifest_url}/release-manifest.sha256.sig" "${TMP_DIR}/release-manifest.sha256.sig" 64 || return $?
   [ "$(wc -c <"${TMP_DIR}/release-manifest.sha256")" -le 65536 ] || return 1
   [ "$(wc -c <"${TMP_DIR}/release-manifest.sha256.sig")" -eq 64 ] || return 1
   openssl pkeyutl -verify -pubin -inkey "$RELEASE_PUBLIC_KEY_FILE" -rawin \
@@ -208,7 +232,7 @@ load_signed_manifest() {
     seen[$2]++ { exit 1 }
     END { if (NR == 0) exit 1 }
   ' "${TMP_DIR}/release-manifest.sha256" || return 1
-  download_release_file "${manifest_url}/${version_file}" "${TMP_DIR}/${version_file}" 256 || return 1
+  download_release_file "${manifest_url}/${version_file}" "${TMP_DIR}/${version_file}" 256 || return $?
   verify_download "$version_file" || return 1
   signed_version=$(tr -d '\r\n' <"${TMP_DIR}/${version_file}")
   printf '%s' "$signed_version" | grep -Eq '^(v[0-9]+\.[0-9]+\.[0-9]+|main)(\+[A-Za-z0-9._-]+)?$' || return 1
@@ -228,9 +252,55 @@ try_download() {
   download_destination="$2"
   base_url="$3"
   rm -f "${TMP_DIR}/${artifact}" "${TMP_DIR}/${artifact}.sha256"
-  download_release_file "${base_url}/${artifact}" "${TMP_DIR}/${artifact}" || return 1
+  download_release_file "${base_url}/${artifact}" "${TMP_DIR}/${artifact}" || return $?
   verify_download "$artifact" || return 1
   mv "${TMP_DIR}/${artifact}" "$download_destination"
+}
+
+batch_panel_url() {
+  # v2.0.15 can launch this signed installer. Its installed CLI already knows
+  # how to parse the local configuration and list the device-platform panel.
+  [ "$ACTION" = upgrade ] || return 1
+  printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+[+][a-zA-Z0-9._-]+$' || return 1
+  endpoint=$CONTROL_URL
+  if [ -z "$endpoint" ]; then
+    rows=$("$CLI_PATH" list) || return 1
+    endpoint=$(printf '%s\n' "$rows" | awk '
+      $2 == "device-platform" { if (url && url != $3) ambiguous=1; url=$3 }
+      END { if (ambiguous || !url) exit 1; print url }') || return 1
+  fi
+  case "$endpoint" in *[[:space:]]*) return 1 ;; esac
+  printf '%s\n' "$endpoint" | grep -Eq '^https://([a-zA-Z0-9.-]+|\[[[:xdigit:]:.]+\])(:[0-9]+)?(/[a-zA-Z0-9._~%/+:-]*)?$' || return 1
+  printf '%s' "${endpoint%/}"
+}
+
+apply_panel_upgrade() (
+  # /tmp is often a small tmpfs on Alpine. Keep the archive and extracted
+  # binaries together on disk when /var/tmp is available.
+  if package_dir=$(mktemp -d /var/tmp/corade-upgrade.XXXXXXXX 2>/dev/null); then
+    TMP_DIR=$package_dir
+  else
+    TMP_DIR="$TMP_DIR/panel-package"
+    mkdir -m 700 "$TMP_DIR" || return 1
+  fi
+  trap 'rm -rf -- "$TMP_DIR"' EXIT
+  trap 'exit 130' HUP INT TERM
+  panel_cache_download=1
+  mirror="$1/ca/wj/releases/$VERSION"
+  archive=corade-offline-linux.tar.gz
+  load_signed_manifest "$mirror" agent-version.txt "$VERSION" || return 1
+  download_release_file "$mirror/$archive" "$TMP_DIR/$archive" || return 1
+  verify_download "$archive" || return 1
+  tar -xzf "$TMP_DIR/$archive" -C "$TMP_DIR" || return 1
+  cmp "$TMP_DIR/agent-version.txt" "$TMP_DIR/corade-offline/release/agent-version.txt" || return 1
+  [ "$(date +%s)" -lt "$CORADE_DOWNLOAD_DEADLINE" ] || return 1
+  /bin/sh "$TMP_DIR/corade-offline/upgrade.sh" --apply
+)
+
+stage_primary_release() {
+  load_signed_manifest "$1" agent-version.txt "$VERSION" || return $?
+  try_download "$AGENT_ARTIFACT" "$STAGED_BINARY" "$1" || return $?
+  try_download "$CLI_ARTIFACT" "$STAGED_CLI" "$1"
 }
 
 stage_artifacts() {
@@ -248,9 +318,23 @@ stage_artifacts() {
     esac
     base_url="https://github.com/${REPOSITORY}/releases/download/${release_tag}"
     log "downloading ${REPOSITORY} release ${VERSION}"
-    load_signed_manifest "$base_url" agent-version.txt "$VERSION" || fail "release signature or requested version verification failed"
-    try_download "$AGENT_ARTIFACT" "$STAGED_BINARY" "$base_url" || fail "could not download a verified Agent binary"
-    try_download "$CLI_ARTIFACT" "$STAGED_CLI" "$base_url" || fail "could not download a verified coradectl binary"
+    if panel=$(batch_panel_url); then
+      # Reserve time for a complete panel transfer if GitHub stalls mid-file.
+      now=$(date +%s)
+      primary_deadline=$((now + (CORADE_DOWNLOAD_DEADLINE - now) / 2))
+      if (CORADE_DOWNLOAD_DEADLINE=$primary_deadline; stage_primary_release "$base_url"); then
+        :
+      else
+        status=$?
+        [ "$status" = 75 ] || fail "GitHub release verification or staging failed"
+        log "GitHub download unavailable; switching to the panel's signed CPP package for $VERSION"
+        rm -f "$STAGED_BINARY" "$STAGED_CLI" "$TMP_DIR/$AGENT_ARTIFACT" "$TMP_DIR/$CLI_ARTIFACT"
+        apply_panel_upgrade "$panel" || fail "panel upgrade failed; see the installer result above"
+        exit 0
+      fi
+    else
+      stage_primary_release "$base_url" || fail "could not stage the verified release from GitHub"
+    fi
   fi
 
   chmod 755 "$STAGED_BINARY"
@@ -373,6 +457,7 @@ trap finish_install EXIT
 if [ "$ACTION" = "upgrade" ]; then
   [ -f "$CONFIG_FILE" ] && [ -f "$ENV_FILE" ] && service_file_exists || fail "Corade is not installed; run install first"
   : "${CORADE_DOWNLOAD_DEADLINE:=$(($(date +%s) + 540))}"
+  case "$CORADE_DOWNLOAD_DEADLINE" in *[!0-9]*) fail "invalid download deadline" ;; esac
   stage_artifacts
   [ "$(date +%s)" -lt "$CORADE_DOWNLOAD_DEADLINE" ] || fail "download deadline expired before switching binaries"
   acquire_install_lock

@@ -2,7 +2,9 @@ package deviceplatform
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -11,10 +13,12 @@ import (
 	"time"
 )
 
+//go:embed fetch-upgrade.sh
+var fetchUpgradeScript string
+
 const (
-	agentUpgradeScriptPrefix = `umask 077; upgrade_dir=$(mktemp -d) || exit $?; trap 'rm -rf -- "$upgrade_dir"' EXIT; upgrade_script="$upgrade_dir/corade-install.sh"; `
-	upgradeLogDir            = "/var/log/corade"
-	upgradeLogPath           = "/var/log/corade/upgrade.log"
+	upgradeLogDir  = "/var/log/corade"
+	upgradeLogPath = "/var/log/corade/upgrade.log"
 )
 
 type upgradeInitSystem string
@@ -24,7 +28,7 @@ const (
 	upgradeOpenRC  upgradeInitSystem = "openrc"
 )
 
-func scheduleAgentUpgrade(ctx context.Context, taskID, targetVersion, statePath string) error {
+func scheduleAgentUpgrade(ctx context.Context, taskID, targetVersion, statePath, panelURL string) error {
 	unitSuffix := sanitizeUnitSuffix(taskID)
 	if unitSuffix == "" {
 		return fmt.Errorf("invalid upgrade task id %q", taskID)
@@ -44,7 +48,7 @@ func scheduleAgentUpgrade(ctx context.Context, taskID, targetVersion, statePath 
 
 	scheduleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	command := buildUpgradeCommand(scheduleCtx, initSystem, unitSuffix, targetVersion, taskID, upgradeResultPath(statePath))
+	command := buildUpgradeCommand(scheduleCtx, initSystem, unitSuffix, targetVersion, taskID, upgradeResultPath(statePath), panelURL)
 	command.WaitDelay = 2 * time.Second
 	if output, commandErr := command.CombinedOutput(); commandErr != nil {
 		if scheduleCtx.Err() != nil {
@@ -67,23 +71,13 @@ func detectUpgradeInitSystem() (upgradeInitSystem, error) {
 	return "", fmt.Errorf("no supported service manager found for Agent upgrade")
 }
 
-func buildUpgradeCommand(ctx context.Context, initSystem upgradeInitSystem, unitSuffix string, targetVersion ...string) *exec.Cmd {
-	version := ""
-	taskID := ""
-	resultPath := ""
-	if len(targetVersion) > 0 {
-		version = strings.TrimSpace(targetVersion[0])
-	}
-	if len(targetVersion) > 1 {
-		taskID = strings.TrimSpace(targetVersion[1])
-	}
-	if len(targetVersion) > 2 {
-		resultPath = strings.TrimSpace(targetVersion[2])
-	}
+func buildUpgradeCommand(ctx context.Context, initSystem upgradeInitSystem, unitSuffix, version, taskID, resultPath, panelURL string) *exec.Cmd {
 	deadline := strconv.FormatInt(time.Now().Add(9*time.Minute).Unix(), 10)
-	script := "export CORADE_DOWNLOAD_DEADLINE=" + deadline + "; " + buildUpgradeScript(version, taskID, resultPath)
+	script := "export CORADE_DOWNLOAD_DEADLINE=" + deadline + "; " + buildUpgradeScript(version, taskID, resultPath, panelURL)
 	label := "corade-upgrade:" + taskID
 	if initSystem == upgradeSystemd {
+		// Transient service commands expand dollars before /bin/sh receives them.
+		script = strings.ReplaceAll(script, "$", "$$")
 		return exec.CommandContext(ctx, "systemd-run",
 			"--unit=corade-agent-upgrade-"+unitSuffix,
 			"--description=Upgrade Corade Agent",
@@ -102,8 +96,8 @@ func buildUpgradeCommand(ctx context.Context, initSystem upgradeInitSystem, unit
 	return exec.CommandContext(ctx, "/bin/sh", "-c", detached)
 }
 
-func buildUpgradeScript(targetVersion, taskID, resultPath string) string {
-	installer := signedUpgradeInstaller(targetVersion)
+func buildUpgradeScript(targetVersion, taskID, resultPath, panelURL string) string {
+	installer := signedUpgradeInstaller(targetVersion, panelURL)
 	if taskID == "" || resultPath == "" {
 		return installer
 	}
@@ -118,6 +112,8 @@ func buildUpgradeScript(targetVersion, taskID, resultPath string) string {
 		"printf '%s\\n' \"$$\" >" + marker + " || exit 125; " +
 		"output_file=$(mktemp) || { printf '%s failed 125\n' " + shellQuote(taskID) + " >" + shellQuote(resultPath) + " 2>/dev/null || true; printf '%s' 'could not create upgrade output file' >" + shellQuote(resultErrorPath) + " 2>/dev/null || true; exit 125; }; trap 'rm -f \"$output_file\"' EXIT; " +
 		"result_status=succeeded; result_code=0; if /bin/sh -c " + shellQuote(installer) + " >\"$output_file\" 2>&1; then :; else result_code=$?; result_status=failed; fi; " +
+		"if grep -Fq " + shellQuote("switching to the panel's signed CPP package") + " \"$output_file\"; then printf '%s\\n' " + shellQuote("Switched to the panel's signed CPP package: target="+targetVersion) + "; fi; " +
+		"printf '%s %s (%s)\\n' " + shellQuote("Agent upgrade "+taskID) + " \"$result_status\" \"$result_code\"; " +
 		"if [ \"$result_status\" = failed ]; then " +
 		"message_tmp=" + shellQuote(resultErrorPath) + ".$$; " +
 		"tail -c 1800 \"$output_file\" 2>/dev/null | tr '\\r\\n' ' ' >\"$message_tmp\" || true; " +
@@ -138,14 +134,19 @@ func validateUpgradeVersion(version string) error {
 	return nil
 }
 
-func signedUpgradeInstaller(version string) string {
+func signedUpgradeInstaller(version, panelURL string) string {
 	if validateUpgradeVersion(version) != nil {
 		return "echo 'an exact signed release version is required' >&2; exit 1"
 	}
-	base := "https://github.com/ClaraCora/CPP/releases/download/corade-" + strings.SplitN(version, "+", 2)[0]
-	return agentUpgradeScriptPrefix + "release_base=" + shellQuote(base) + "; " +
-		`for asset in corade-install.sh release-manifest.sha256 release-manifest.sha256.sig agent-version.txt; do remaining=$((CORADE_DOWNLOAD_DEADLINE - $(date +%s))); [ "$remaining" -gt 0 ] || exit 124; [ "$remaining" -le 120 ] || remaining=120; curl --proto '=https' --proto-redir '=https' -fsSL --max-time "$remaining" --max-filesize 1048576 "$release_base/$asset" -o "$upgrade_dir/$asset" || exit $?; done; ` +
-		`/usr/local/bin/coradectl verify-release --directory "$upgrade_dir" --artifact corade-install.sh --file "$upgrade_script" --version ` + shellQuote(version) + ` || exit $?; /bin/sh "$upgrade_script" upgrade --version ` + shellQuote(version)
+	// Only the local instance configuration can supply the mirror. Keep HTTP
+	// loopback controllers usable for their existing GitHub-only upgrades.
+	endpoint, err := url.Parse(strings.TrimSpace(panelURL))
+	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || strings.Contains(panelURL, "#") {
+		panelURL = ""
+	} else {
+		panelURL = strings.TrimRight(endpoint.String(), "/")
+	}
+	return "set -- " + shellQuote(version) + " " + shellQuote(panelURL) + "\n" + fetchUpgradeScript
 }
 
 func shellQuote(value string) string {

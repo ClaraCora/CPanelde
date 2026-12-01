@@ -187,7 +187,11 @@ func versionsEqual(current, target string) bool {
 }
 
 func targetVersionMatches(current, target string) bool {
-	target = strings.ToLower(strings.TrimSpace(target))
+	target = strings.TrimSpace(target)
+	if strings.Contains(target, "+") {
+		return strings.TrimPrefix(strings.TrimSpace(current), "corade-") == strings.TrimPrefix(target, "corade-")
+	}
+	target = strings.ToLower(target)
 	if target == "latest" || target == "corade-latest" {
 		return true // the rolling tag has no immutable value to compare locally
 	}

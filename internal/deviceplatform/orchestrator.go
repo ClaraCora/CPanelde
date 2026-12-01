@@ -66,7 +66,9 @@ func New(cfg *config.Config, version string) *Orchestrator {
 	return &Orchestrator{
 		cfg: cfg, version: version, client: client, initErr: initErr,
 		nodes: make(map[int]*nodeHandle), statuses: make(map[int]chan<- controlplane.StatusChange),
-		scheduleUpgrade:  scheduleAgentUpgrade,
+		scheduleUpgrade: func(ctx context.Context, taskID, targetVersion, statePath string) error {
+			return scheduleAgentUpgrade(ctx, taskID, targetVersion, statePath, cfg.Control.URL)
+		},
 		upgradeStatePath: upgradeStatePath(cfg.Kernel.ConfigDir),
 	}
 }

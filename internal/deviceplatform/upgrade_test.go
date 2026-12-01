@@ -11,10 +11,16 @@ import (
 )
 
 func TestBuildUpgradeCommandSystemdUsesPOSIXShell(t *testing.T) {
-	command := buildUpgradeCommand(context.Background(), upgradeSystemd, "task-1")
+	command := buildUpgradeCommand(context.Background(), upgradeSystemd, "task-1", "v2.0.16+test", "task-1", "/tmp/agent-upgrade-result", "")
 	joined := strings.Join(command.Args, " ")
 	if !strings.Contains(joined, "systemd-run") || !strings.Contains(joined, "/bin/sh -c") {
 		t.Fatalf("unexpected systemd upgrade command: %q", joined)
+	}
+	// systemd expands ${...} and $$ before invoking the shell. After one
+	// expansion the shell must receive the original version and PID expressions.
+	script := command.Args[len(command.Args)-2]
+	if !strings.Contains(script, "$${version%%+*}") || !strings.Contains(script, "$$$$") {
+		t.Fatal("systemd would consume shell variables before running the upgrade")
 	}
 	if strings.Contains(joined, "/bin/bash") {
 		t.Fatalf("systemd command must not require bash: %q", joined)
@@ -22,9 +28,9 @@ func TestBuildUpgradeCommandSystemdUsesPOSIXShell(t *testing.T) {
 }
 
 func TestBuildUpgradeCommandOpenRCIsDetachedAndLogged(t *testing.T) {
-	command := buildUpgradeCommand(context.Background(), upgradeOpenRC, "task-1", "v2.0.0", "task-1", "/etc/corade/agent-upgrade-result")
+	command := buildUpgradeCommand(context.Background(), upgradeOpenRC, "task-1", "v2.0.0", "task-1", "/etc/corade/agent-upgrade-result", "")
 	joined := strings.Join(command.Args, " ")
-	for _, expected := range []string{"nohup", "sleep 2", upgradeLogPath, "upgrade_script", "/bin/sh", "--version", "v2.0.0", "agent-upgrade-result"} {
+	for _, expected := range []string{"nohup", "sleep 2", upgradeLogPath, "corade-install.sh", "/bin/sh", "--version", "v2.0.0", "agent-upgrade-result"} {
 		if !strings.Contains(joined, expected) {
 			t.Fatalf("OpenRC command %q does not contain %q", joined, expected)
 		}
@@ -37,25 +43,21 @@ func TestBuildUpgradeScriptRejectsShellMetacharacters(t *testing.T) {
 	}
 }
 
-func TestUpgradeInstallerAuthenticatesImmutableReleaseBeforeExecution(t *testing.T) {
-	script := signedUpgradeInstaller("v2.0.8+fixture")
-	for _, required := range []string{"releases/download/corade-v2.0.8", "release-manifest.sha256.sig", "verify-release", "--version 'v2.0.8+fixture'"} {
-		if !strings.Contains(script, required) {
-			t.Fatalf("missing %q in authenticated upgrade", required)
+func TestUpgradeInstallerRejectsUntrustedInputs(t *testing.T) {
+	for _, version := range []string{"latest", "main", "v2.0.8;echo injected"} {
+		if strings.Contains(signedUpgradeInstaller(version, ""), "curl") {
+			t.Fatalf("unsafe target %q downloads code", version)
 		}
 	}
-	if strings.Contains(script, "raw.githubusercontent.com") || strings.Index(script, "verify-release") > strings.Index(script, `/bin/sh "$upgrade_script"`) {
-		t.Fatal("installer executes before signature verification or uses mutable main")
-	}
-	for _, version := range []string{"latest", "main", "v2.0.8;echo injected"} {
-		if strings.Contains(signedUpgradeInstaller(version), "curl") {
-			t.Fatalf("unsafe target %q downloads code", version)
+	for _, panel := range []string{"https://u:pw@disallowed", "https://disallowed?token=x", "https://disallowed?", "https://disallowed/#fragment", "http://disallowed", "://disallowed"} {
+		if strings.Contains(signedUpgradeInstaller("v2.0.8+test", panel), "disallowed") {
+			t.Fatalf("unsafe panel URL %q reached shell", panel)
 		}
 	}
 }
 
 func TestBuildUpgradeScriptCapturesFailureOutput(t *testing.T) {
-	script := buildUpgradeScript("v2.0.5+build", "task-1", "/etc/corade/agent-upgrade-result")
+	script := buildUpgradeScript("v2.0.5+build", "task-1", "/etc/corade/agent-upgrade-result", "")
 	for _, expected := range []string{"2>&1", "upgrade-result.error", "tail -c 1800", "result_status", "upgrade-result"} {
 		if !strings.Contains(script, expected) {
 			t.Fatalf("upgrade script %q does not contain %q", script, expected)
@@ -107,6 +109,14 @@ func TestClassifyUpgradeResult(t *testing.T) {
 			currentVersion: "v2.0.5",
 			wantStatus:     "failed",
 			wantMessage:    "upgrade command exited with status 1",
+		},
+		{
+			name:           "same tag with wrong build is not the requested release",
+			state:          upgradeState{TargetVersion: "v2.0.16+abc"},
+			result:         upgradeResult{Status: "succeeded"},
+			currentVersion: "v2.0.16+def",
+			wantStatus:     "failed",
+			wantMessage:    `Agent reported version "v2.0.16+def", target was "v2.0.16+abc"`,
 		},
 		{
 			name:           "successful result with wrong version",

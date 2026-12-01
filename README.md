@@ -51,6 +51,17 @@ Upgrade an installed Agent without entering its communication key again:
 sudo coradectl upgrade
 ```
 
+Starting with v2.0.16, panel-initiated upgrades try GitHub first. On a download
+timeout the Agent retrieves the same build's official CPP offline bundle from
+its configured HTTPS panel. It checks the signed manifest, full build version
+and archive digest with its installed release key before extracting the bundle.
+When the new service fails its health check, the installer restores the previous
+Agent and CLI. The selected source is recorded in `/var/log/corade/upgrade.log`.
+
+For the first upgrade from v2.0.15, the old launcher still needs GitHub for
+the small signed installer and its verification files. Once started, the new
+installer can switch to the panel if a binary download stalls.
+
 Offline upgrades are a standard release asset starting with v2.0.11. Download
 `corade-offline-linux.tar.gz`, `.tar.gz.sha256` and `.tar.gz.sha256.sig` from
 [CPP releases](https://github.com/ClaraCora/CPP/releases/tag/corade-latest).
