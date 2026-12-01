@@ -133,8 +133,17 @@ func TestHysteriaUserTrafficWithInboundStats(t *testing.T) {
 			stats := server.instance.GetFeature(xraystats.ManagerType()).(xraystats.Manager)
 			for _, direction := range []string{"uplink", "downlink"} {
 				counter := stats.GetCounter(fmt.Sprintf("inbound>>>hysteria-in>>>traffic>>>%s", direction))
-				if counter == nil || counter.Value() < int64(len(payload)) {
-					t.Errorf("system inbound %s counter is missing or too small", direction)
+				if counter == nil {
+					t.Fatalf("system inbound %s counter is missing", direction)
+				}
+				// The system counter is incremented after the underlying Write returns.
+				// A loopback client can receive the echo before that increment.
+				for counter.Value() < int64(len(payload)) {
+					select {
+					case <-ctx.Done():
+						t.Fatalf("system inbound %s = %d, want at least %d", direction, counter.Value(), len(payload))
+					case <-time.After(time.Millisecond):
+					}
 				}
 			}
 		})
